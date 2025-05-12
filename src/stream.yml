@@ -1,0 +1,30 @@
+id: based
+feed:
+  - id: death_report
+    selector: |
+      {
+        "selector": {
+          "form": "death_report"
+        }
+      }
+transformer:
+  - feed: death_report
+    fields:
+      id: doc->>'_id' 
+      patient_id: doc->'fields'->>'patient_id'
+      date_of_death: doc->'fields'->'group_death'->>'date_of_death' 
+      place_of_death: doc->'fields'->'group_death'->>'place_of_death' 
+      death_type: doc->'fields'->>'death_type'
+    handler:
+    - id: copy_table
+      type: map
+      destination: | 
+        CREATE TABLE IF NOT EXISTS death_report (
+          id TEXT, 
+          patient_id TEXT, 
+          date_of_death TEXT, 
+          place_of_death TEXT, 
+          death_type TEXT,
+          PRIMARY KEY(id)
+        );
+  
