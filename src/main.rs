@@ -3,35 +3,37 @@ mod state;
 mod transformer;
 
 use std::{
-    collections::HashMap,
     env, fs,
     sync::{atomic::AtomicU64, Arc},
 };
 
 use change_log::{ChangesFeed, Client, Log, Sequence};
 use env_logger::Env;
-use rusqlite::Connection;
+use regex::Regex;
 use serde::Deserialize;
-use state::{Database, Sqlite};
+use state::{Aggregates, Column, Database, Sqlite, TableConfig};
 use transformer::Transformer;
 
 #[derive(Deserialize)]
 struct FeedConfig {
     id: String,
     selector: String,
+    fields: Vec<Column>,
 }
 
 #[derive(Deserialize)]
-struct HandlerConfig {
+struct SinkConfig {
     id: String,
-    destination: String,
+    name: Option<String>,
+    pks: Option<Vec<String>>,
+    fields: Option<Vec<String>>,
+    aggregates: Option<Aggregates>,
 }
 
 #[derive(Deserialize)]
 struct TransfomerConfig {
     feed: String,
-    fields: HashMap<String, String>,
-    handler: Vec<HandlerConfig>,
+    sink: Vec<SinkConfig>,
 }
 
 #[derive(Deserialize)]
@@ -41,7 +43,57 @@ struct Config {
     transformer: Vec<TransfomerConfig>,
 }
 
-#[tokio::main]
+fn gen_table_config(fields: &Vec<Column>, sink_config: &SinkConfig) -> TableConfig {
+    let name = sink_config.name.clone().unwrap_or(sink_config.id.clone());
+    let (cols, pks) = match &sink_config.aggregates {
+        Some(aggrs) => {
+            let mut cols = Vec::new();
+            cols.extend(aggrs.fields.clone());
+            cols.extend(aggrs.group_by.clone());
+            cols = cols
+                .iter()
+                .map(|col| {
+                    let mut expr = col.expr.clone();
+                    for table_field in fields {
+                        let re = Regex::new(&format!(r"\b{}\b", &table_field.name)).unwrap();
+                        expr = re.replace_all(&expr, &table_field.expr).to_string();
+                    }
+                    Column {
+                        name: col.name.clone(),
+                        expr,
+                        r#type: col.r#type.clone(),
+                    }
+                })
+                .collect();
+            let pks = aggrs.group_by.iter().map(|f| f.name.clone()).collect();
+            (cols, pks)
+        }
+        None => {
+            let pks = sink_config.pks.clone().unwrap();
+            let cols = fields
+                .iter()
+                .filter(|field| {
+                    if let Some(sink_fields) = &sink_config.fields {
+                        sink_fields.contains(&field.name)
+                    } else {
+                        true
+                    }
+                })
+                .map(|i| i.clone())
+                .collect();
+            (cols, pks)
+        }
+    };
+
+    TableConfig {
+        name,
+        cols,
+        pks,
+        aggr: sink_config.aggregates.clone(),
+    }
+}
+
+#[tokio::main(flavor = "current_thread")]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let env = Env::default().filter_or("LOG_LEVEL", "trace");
     env_logger::init_from_env(env);
@@ -50,9 +102,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let conn_str = env::var("CONN_STR").unwrap_or(
         "https://medic:password@192-168-100-2.local-ip.medicmobile.org:10443/medic".to_string(),
     );
-    let conn = Connection::open("db.sqlite")?;
-    let client = Arc::new(Client::new(conn_str.to_string()));
-    let db = Sqlite::init(conn, client.clone()).await.unwrap();
+
+    let client: Box<dyn state::Remote> = Box::new(Client::new(conn_str.to_string()));
+    let client = Arc::new(client);
+
+    let db = Sqlite::new("db.sqlite", client.clone()).await.unwrap();
     let state: Arc<Box<dyn Database>> = Arc::new(Box::new(db));
 
     let log_sequence: u64 = state
@@ -75,9 +129,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 .unwrap(),
         ),
     );
+    let feed_fields: Vec<Column> = config.feed[0].fields.clone();
 
     for tranformer in config.transformer {
-        for handler in tranformer.handler {
+        for handler in tranformer.sink {
             let state = state.clone();
             let barrier = log_sequence.clone();
             let handler_seq = state
@@ -86,13 +141,14 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 .unwrap()
                 .unwrap()
                 .parse::<u64>()?;
+            let handler_seq = Sequence::new(AtomicU64::from(handler_seq));
 
+            let table_config = gen_table_config(&feed_fields, &handler);
             let handler = Transformer::new(
-                handler.id,
+                handler.id.clone(),
                 tranformer.feed.clone(),
-                tranformer.fields.clone(),
-                handler.destination,
-                Sequence::new(AtomicU64::from(handler_seq)),
+                handler_seq,
+                table_config,
                 state,
             );
             tokio::task::spawn(async move { handler.run(barrier).await });

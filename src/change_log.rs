@@ -1,5 +1,5 @@
 use std::{
-    io::{Error, ErrorKind},
+    io::{self, Error, ErrorKind},
     sync::{
         atomic::{AtomicU64, Ordering},
         Arc,
@@ -7,11 +7,12 @@ use std::{
     time::Duration,
 };
 
+use async_trait::async_trait;
 use log::{error, info, warn};
 use reqwest::Url;
 use serde::{Deserialize, Serialize};
 
-use crate::state::Database;
+use crate::state::{Database, Remote};
 
 #[derive(Serialize, Deserialize, Clone, Debug)]
 pub struct Rev {
@@ -71,7 +72,10 @@ impl Client {
             client: reqwest::Client::new(),
         }
     }
+}
 
+#[async_trait]
+impl Remote for Client {
     async fn get_changes(
         &self,
         since: Option<String>,
@@ -89,23 +93,22 @@ impl Client {
             .body(selector.unwrap_or_default())
             .send()
             .await?;
-
         response.json().await
     }
 
-    pub async fn get_docs(
+    async fn get_docs(
         &self,
-        request: BulkDocRequest,
-    ) -> reqwest::Result<Vec<serde_json::Value>> {
+        doc_ids: Vec<DocRef>,
+    ) -> Result<Vec<serde_json::Value>, reqwest::Error> {
         let url = Url::parse(&format!("{}/_bulk_get", &self.conn_str)).unwrap();
+        let req_body = BulkDocRequest { docs: doc_ids };
         let response = self
             .client
             .post(url)
             .header(reqwest::header::CONTENT_TYPE, "application/json")
-            .body(serde_json::to_string(&request).unwrap())
+            .body(serde_json::to_string(&req_body).unwrap())
             .send()
             .await?;
-
         let result: BulkDocResult = response.json().await?;
         let docs = result
             .results
@@ -117,7 +120,6 @@ impl Client {
                 result.docs[0].error.clone().unwrap().clone()
             })
             .collect();
-
         Ok(docs)
     }
 }
@@ -126,13 +128,13 @@ pub struct ChangesFeed {
     id: String,
     last_seq: Option<String>,
     selector: Option<String>,
-    client: Arc<Client>,
+    client: Arc<Box<dyn Remote>>,
 }
 
 impl ChangesFeed {
     pub fn new(
         id: String,
-        client: Arc<Client>,
+        client: Arc<Box<dyn Remote>>,
         selector: Option<String>,
         last_seq: Option<String>,
     ) -> Self {

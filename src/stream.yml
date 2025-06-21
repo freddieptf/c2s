@@ -7,24 +7,43 @@ feed:
           "form": "death_report"
         }
       }
+    fields:
+      - name: id
+        expr: doc->>'_id'
+        type: TEXT
+      - name: patient_id 
+        expr: doc->'fields'->>'patient_id'
+        type: TEXT
+      - name: date_of_death
+        expr: doc->'fields'->'group_death'->>'date_of_death' 
+        type: TIMESTAMP
+      - name: place_of_death
+        expr: doc->'fields'->'group_death'->>'place_of_death' 
+        type: TEXT
+      - name: death_type
+        expr: doc->'fields'->>'death_type'
+        type: TEXT
+
 transformer:
   - feed: death_report
-    fields:
-      id: doc->>'_id' 
-      patient_id: doc->'fields'->>'patient_id'
-      date_of_death: doc->'fields'->'group_death'->>'date_of_death' 
-      place_of_death: doc->'fields'->'group_death'->>'place_of_death' 
-      death_type: doc->'fields'->>'death_type'
-    handler:
-    - id: copy_table
-      type: map
-      destination: | 
-        CREATE TABLE IF NOT EXISTS death_report (
-          id TEXT, 
-          patient_id TEXT, 
-          date_of_death TEXT, 
-          place_of_death TEXT, 
-          death_type TEXT,
-          PRIMARY KEY(id)
-        );
-  
+    sink:
+      - id: copy_table
+        name: death_report
+        pks:
+          - id
+            
+      - id: aggr_table
+        name: death_report_aggr
+        aggregates:
+          fields:
+            - name: home_deaths
+              expr: COUNT(patient_id) FILTER (WHERE place_of_death="home")
+              type: INTEGER
+            - name: hf_deaths
+              expr: COUNT(patient_id) FILTER (WHERE place_of_death="health_facility")
+              type: INTEGER
+          group_by:
+            - name: date_of_death
+              expr: strftime('%Y-%m', date_of_death)
+              type: TEXT
+        
