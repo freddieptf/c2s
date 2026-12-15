@@ -45,6 +45,7 @@ Copy `stream.example.yml` to `stream.yml` (ignored by git) and edit it. Unknown 
 | `id` | Feed name. Its position in the stream is stored under this name. |
 | `selector` | JSON body of the `_changes` request, `{"selector": {...}}`. c2s adds `{"_deleted": true}` as an alternative, because a deleted document keeps no fields for a selector to match. |
 | `url_env` | Name of the environment variable holding the CouchDB address. Default `CONN_STR`. |
+| `batch_size` | Changes asked of CouchDB at a time, 1 to 50000. Default 1000. Larger batches mean fewer round trips and more memory. A `like` feed takes its original's value unless it sets its own. |
 | `sources[]` | The types of documents the feed carries. |
 | `fields[]` | Shorthand for a single source named like the feed, with no `where`. Give `fields` or `sources`, not both. |
 | `like` | Name of another feed. See *Several feeds with the same shape*. |
@@ -57,7 +58,7 @@ Copy `stream.example.yml` to `stream.yml` (ignored by git) and edit it. Unknown 
 | `where` | Optional SQLite condition over `doc`, such as `doc->>'type' = 'item'`. Documents that do not match are not kept. A document whose type changes moves from one source to another. |
 | `fields[]` | Columns stored for each document. |
 
-One feed with many sources makes one request stream to CouchDB, however many types it carries. Use one selector broad enough for all of them, such as `{"selector": {"_id": {"$gt": null}}}`, and one source per type. Every source tests every document in a batch, so the cost grows with the number of sources; 60 sources over 220,000 documents took about 33 seconds in a test, against about 13 seconds for two sources over a similar number.
+One feed with many sources makes one request stream to CouchDB, however many types it carries. Use one selector broad enough for all of them, such as `{"selector": {"_id": {"$gt": null}}}`, and one source per type. Every source tests every document in a batch, so the cost grows with the number of sources.
 
 **`sources[].fields[]`**
 
@@ -121,10 +122,20 @@ A view is a copy or an aggregate.
 | `name` | Column name. |
 | `count` | Expression. Counts documents where it is not NULL. |
 | `sum` | Expression. Sums it over documents. |
+| `avg` | Expression. Average over documents where it is not NULL. |
+| `min` | Expression. Smallest value. Needs a `type`. |
+| `max` | Expression. Largest value. Needs a `type`. |
+| `count_distinct` | Expression. Number of different values, not counting NULL. |
 | `where` | Optional condition. Only matching documents count. |
-| `type` | `integer` or `real`. Default `integer` for `count`, `real` for `sum`. |
+| `type` | Default `integer` for `count` and `count_distinct`, `real` for `sum` and `avg`. `min` and `max` have the type of the column they read, so it has to be given. |
 
-Give each aggregate exactly one of `count` or `sum`. Groups with no documents left are removed.
+Give each aggregate exactly one of the six functions. Groups with no documents left are removed.
+
+`count` and `sum` are kept by adding up each batch's changes. The others keep a little state of their own, also updated from the changes only:
+
+- `avg` keeps a sum and a count next to the column.
+- `min` and `max` keep only the extreme. A new value is merged into it. When a removed document held the stored extreme, that group is read again from the stored rows of the source, through an index on the group keys. The group expressions must give the same result every time they are evaluated.
+- `count_distinct` keeps a table of every distinct value in each group, with how many documents hold it, because a value can only be dropped once nobody holds it. On a column that differs in every document that is about one row per document.
 
 Editing a source or view after its state was built is refused at startup, because the stored rows would no longer match. Add a new view instead; it is filled from the stored rows. Changing a view's `sinks` is allowed.
 

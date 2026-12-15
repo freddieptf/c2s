@@ -7,14 +7,17 @@
 //! records which output rows changed in an outbox. Sinks read the outbox at
 //! their own pace. Everything for a batch commits in one transaction.
 
+mod aggregate;
 pub mod config;
 
 use std::fmt;
 use std::sync::Arc;
 use std::time::Duration;
 
-use c2s_core::{quote_ident, Batch, Change, ColumnType, Sink, SinkError, Value, ViewSchema};
-use config::{Aggregate, Config, Function, Source, View, ViewKind};
+use c2s_core::{
+    quote_ident, Batch, Change, Column, ColumnType, Sink, SinkError, Value, ViewSchema,
+};
+use config::{Config, Source, View, ViewKind};
 use libsql::{params, Builder, Connection};
 use tokio::sync::{watch, Mutex};
 use tokio::task::JoinHandle;
@@ -81,6 +84,25 @@ fn feed_table(feed: &str) -> String {
 
 fn view_table(view: &str) -> String {
     quote_ident(&format!("v_{view}"))
+}
+
+/// The columns of a row as the arguments of `json_array`. SQLite writes a
+/// real with 15 digits there, which is not what was stored, so reals are
+/// written with the 17 that read back exactly.
+fn row_json(columns: &[Column]) -> String {
+    columns
+        .iter()
+        .map(|c| {
+            let name = quote_ident(&c.name);
+            match c.ty {
+                ColumnType::Real => format!(
+                    "CASE WHEN {name} IS NULL THEN NULL ELSE json(printf('%!.17g', {name})) END"
+                ),
+                _ => name,
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(", ")
 }
 
 fn names(columns: &[&str]) -> String {
@@ -438,13 +460,12 @@ impl Engine {
         view: &View,
         schema: &ViewSchema,
     ) -> Result<Vec<Vec<Value>>, EngineError> {
-        let columns: Vec<&str> = schema.columns.iter().map(|c| c.name.as_str()).collect();
         let mut rows = self
             .conn
             .query(
                 &format!(
                     "SELECT json_array({}) FROM {}",
-                    names(&columns),
+                    row_json(&schema.columns),
                     view_table(&view.name)
                 ),
                 (),
@@ -720,11 +741,27 @@ async fn create_view_table(
             format!("{} {}{}", quote_ident(&c.name), sqlite_type(c.ty), not_null)
         })
         .collect();
-    if let ViewKind::Aggregate { .. } = view.kind {
-        columns.push("_rows INTEGER NOT NULL".into());
+    let mut extra = Vec::new();
+    if let ViewKind::Aggregate {
+        group_by,
+        aggregates,
+    } = &view.kind
+    {
+        columns.extend(aggregate::hidden_columns(aggregates));
+        extra = aggregate::value_tables(&view.name, group_by, aggregates);
+        if aggregate::extremes(aggregates).next().is_some() {
+            extra.push(aggregate::group_index(
+                &view.name,
+                &feed_table(&source.id),
+                group_by,
+            ));
+        }
     }
     let table = view_table(&view.name);
     let key: Vec<&str> = schema.key.iter().map(String::as_str).collect();
+    for statement in extra {
+        conn.execute(&statement, ()).await?;
+    }
     // A unique index, not a primary key, because group keys may be NULL.
     conn.execute(
         &format!(
@@ -759,6 +796,7 @@ async fn apply_view(
     let table = view_table(&view.name);
     let columns: Vec<&str> = schema.columns.iter().map(|c| c.name.as_str()).collect();
     let all = names(&columns);
+    let row = row_json(&schema.columns);
 
     let (deleted, inserted) = match &view.kind {
         ViewKind::Copy { key, .. } => {
@@ -783,65 +821,13 @@ async fn apply_view(
             group_by,
             aggregates,
         } => {
-            let mut selects: Vec<String> = group_by
-                .iter()
-                .map(|g| format!("({}) AS {}", g.expr, quote_ident(&g.name)))
-                .collect();
-            selects.extend(aggregates.iter().map(aggregate_delta));
-            selects.push("SUM(_weight) AS _rows".into());
-            let positions: Vec<String> = (1..=group_by.len()).map(|i| i.to_string()).collect();
-
-            // `IS` rather than `=`, so that NULL group keys match each other.
-            let same = |left: &str| -> String {
-                group_by
-                    .iter()
-                    .map(|g| format!("{left}.{0} IS d.{0}", quote_ident(&g.name)))
-                    .collect::<Vec<_>>()
-                    .join(" AND ")
-            };
-            let totals: Vec<String> = aggregates
-                .iter()
-                .map(|a| quote_ident(&a.name))
-                .chain(["_rows".to_string()])
-                .collect();
-            let adds: Vec<String> = totals
-                .iter()
-                .map(|c| format!("{c} = {table}.{c} + d.{c}"))
-                .collect();
-            let with_rows = format!("{all}, _rows");
-            let qualified = columns
-                .iter()
-                .map(|c| format!("v.{}", quote_ident(c)))
-                .collect::<Vec<_>>()
-                .join(", ");
-
-            for statement in [
-                format!(
-                    "CREATE TEMP TABLE _delta AS SELECT {} FROM _changes GROUP BY {}",
-                    selects.join(", "),
-                    positions.join(", ")
-                ),
-                format!(
-                    "CREATE TEMP TABLE _vold AS SELECT {qualified} FROM _delta d JOIN {table} v ON {}",
-                    same("v")
-                ),
-                format!("UPDATE {table} SET {} FROM _delta d WHERE {}", adds.join(", "), same(&table)),
-                format!(
-                    "INSERT INTO {table} ({with_rows}) SELECT {with_rows} FROM _delta d
-                     WHERE NOT EXISTS (SELECT 1 FROM {table} v WHERE {})",
-                    same("v")
-                ),
-                format!(
-                    "DELETE FROM {table} WHERE rowid IN
-                     (SELECT v.rowid FROM _delta d JOIN {table} v ON {} AND v._rows = 0)",
-                    same("v")
-                ),
-                format!(
-                    "CREATE TEMP TABLE _vnew AS SELECT {qualified} FROM _delta d JOIN {table} v ON {}",
-                    same("v")
-                ),
-                "DROP TABLE _delta".to_string(),
-            ] {
+            for statement in aggregate::maintain(
+                &view.name,
+                &feed_table(&source.id),
+                &columns,
+                group_by,
+                aggregates,
+            ) {
                 run(conn, view, &statement).await?;
             }
             (
@@ -857,7 +843,7 @@ async fn apply_view(
                 conn.execute(
                     &format!(
                         "INSERT INTO outbox (view, batch, op, row)
-                         SELECT ?1, ?2, ?3, json_array({all}) FROM {source}"
+                         SELECT ?1, ?2, ?3, json_array({row}) FROM {source}"
                     ),
                     params![view.name.clone(), number as i64, op],
                 )
@@ -885,22 +871,6 @@ async fn run(conn: &Connection, view: &View, statement: &str) -> Result<(), Engi
         .await
         .map_err(|e| EngineError::Data(format!("view {}: {e} (in: {statement})", view.name)))?;
     Ok(())
-}
-
-/// The change an aggregate gets from `_changes`: counts and sums of weights.
-fn aggregate_delta(aggregate: &Aggregate) -> String {
-    let filter = aggregate.filter.as_deref().unwrap_or("TRUE");
-    let (value, filter) = match &aggregate.function {
-        Function::Count(expr) => (
-            "_weight".to_string(),
-            format!("({expr}) IS NOT NULL AND ({filter})"),
-        ),
-        Function::Sum(expr) => (format!("_weight * ({expr})"), filter.to_string()),
-    };
-    format!(
-        "COALESCE(SUM({value}) FILTER (WHERE {filter}), 0) AS {}",
-        quote_ident(&aggregate.name)
-    )
 }
 
 #[cfg(test)]

@@ -80,6 +80,13 @@ views:
       - name: count_beta
         count: owner_id
         where: label = 'beta'
+      # min and max keep the extreme, count_distinct keeps every distinct value; see the README.
+      - name: first_created
+        min: created
+        type: timestamp
+      - name: last_created
+        max: created
+        type: timestamp
 
   - name: entries
     from: entry

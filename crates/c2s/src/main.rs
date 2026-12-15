@@ -55,7 +55,8 @@ async fn run() -> Result<(), String> {
         let conn =
             env::var(url_env).map_err(|_| format!("feed {}: {url_env} is not set", feed.id))?;
         let source = CouchSource::new(&conn, &feed.selector)
-            .map_err(|e| format!("feed {}: {e}", feed.id))?;
+            .map_err(|e| format!("feed {}: {e}", feed.id))?
+            .limit(feed.batch_size);
         let (mut batches, _task) = source.spawn(since.clone(), 2);
         info!("feed {} starts at {since}", feed.id);
         let engine = engine.clone();

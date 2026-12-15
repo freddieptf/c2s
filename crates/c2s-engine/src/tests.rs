@@ -160,6 +160,21 @@ const BY_PLACE: &str = r#"
       - {name: total, sum: "CAST(strftime('%m', created) AS INTEGER)"}
       - {name: items, count: id}"#;
 
+// These keep state of their own besides the totals, see `aggregate`.
+const BY_LABEL: &str = r#"
+  - name: stats
+    from: item
+    sinks: [a]
+    group_by:
+      - {name: label, expr: label}
+    aggregates:
+      - {name: first_created, min: created, type: timestamp}
+      - {name: last_created, max: created, type: timestamp}
+      - {name: months, count_distinct: "strftime('%Y-%m', created)"}
+      - {name: avg_day, avg: "CAST(strftime('%d', created) AS INTEGER)"}
+      - {name: total, count: id}
+      - {name: late, count: id, where: "created >= '2026-02-01'"}"#;
+
 fn yaml(state: &str, views: &[&str]) -> String {
     format!(
         "state: {state:?}
@@ -347,6 +362,55 @@ fn expected_places(model: &Model) -> Vec<Vec<Value>> {
     sorted(rows)
 }
 
+fn expected_stats(model: &Model, normalized: bool) -> Vec<Vec<Value>> {
+    #[derive(Default)]
+    struct Group<'a> {
+        dates: Vec<&'a str>,
+        total: i64,
+        late: i64,
+    }
+    let mut groups: BTreeMap<Option<&str>, Group> = BTreeMap::new();
+    for (label, date) in model.values() {
+        let group = groups.entry(*label).or_default();
+        group.total += 1;
+        if let Some(date) = date {
+            group.dates.push(date);
+            group.late += i64::from(*date >= "2026-02-01");
+        }
+    }
+    let when = |date: Option<&&str>| match (date, normalized) {
+        (None, _) => Null,
+        (Some(d), true) => Text(format!("{d} 00:00:00")),
+        (Some(d), false) => Text(d.to_string()),
+    };
+    let rows = groups
+        .into_iter()
+        .map(|(label, group)| {
+            let months: std::collections::BTreeSet<_> =
+                group.dates.iter().map(|d| &d[..7]).collect();
+            let days: Vec<f64> = group
+                .dates
+                .iter()
+                .map(|d| d[8..10].parse::<f64>().unwrap())
+                .collect();
+            let avg = match days.len() {
+                0 => Null,
+                n => Real(days.iter().sum::<f64>() / n as f64),
+            };
+            vec![
+                text(label),
+                when(group.dates.iter().min()),
+                when(group.dates.iter().max()),
+                Integer(months.len() as i64),
+                avg,
+                Integer(group.total),
+                Integer(group.late),
+            ]
+        })
+        .collect();
+    sorted(rows)
+}
+
 fn model(entries: &[(&'static str, Option<&'static str>, Option<&'static str>)]) -> Model {
     entries
         .iter()
@@ -386,6 +450,18 @@ async fn check(h: &Harness, model: &Model, context: &str) {
             h.b.rows("by_month"),
             expected_months(model),
             "{context}: sink b by_month"
+        );
+    }
+    if has("stats") {
+        assert_eq!(
+            sorted(h.engine.view_rows("stats").await.unwrap()),
+            expected_stats(model, false),
+            "{context}: engine stats"
+        );
+        assert_eq!(
+            h.a.rows("stats"),
+            expected_stats(model, true),
+            "{context}: sink stats"
         );
     }
     if has("by_place") {
@@ -803,7 +879,7 @@ async fn views_match_a_reference_model() {
         };
         // Small caps force deliveries to join few batches, large ones many.
         let mut h = Harness::new_with_rows(
-            &[ITEMS, BY_MONTH, BY_PLACE],
+            &[ITEMS, BY_MONTH, BY_PLACE, BY_LABEL],
             [1, 3, 10, 10_000][seed as usize % 4],
         )
         .await;
@@ -1487,4 +1563,189 @@ fn shared_feeds_are_checked() {
     let text = yaml(":memory:", &[]).replace("\nsinks:", "\n  - {id: second, like: item}\nsinks:");
     let text = text.replace("name: id,", "name: feed,");
     assert!(Config::parse(&text).is_err());
+}
+
+const D1: Option<&str> = Some("2026-01-10");
+const D2: Option<&str> = Some("2026-02-01");
+const D3: Option<&str> = Some("2026-03-05");
+
+#[tokio::test]
+async fn smallest_largest_and_distinct_follow_changes() {
+    let mut h = Harness::new(&[BY_LABEL]).await;
+    h.run(&[
+        Put("a", ALPHA, D1),
+        Put("b", ALPHA, D3),
+        Put("c", ALPHA, D2),
+    ])
+    .await;
+    check(
+        &h,
+        &model(&[("a", ALPHA, D1), ("b", ALPHA, D3), ("c", ALPHA, D2)]),
+        "three",
+    )
+    .await;
+
+    // The smallest is deleted: the next one takes over, which no addition could tell.
+    h.run(&[Delete("a")]).await;
+    check(
+        &h,
+        &model(&[("b", ALPHA, D3), ("c", ALPHA, D2)]),
+        "smallest gone",
+    )
+    .await;
+
+    // The largest moves back in time.
+    h.run(&[Put("b", ALPHA, D1)]).await;
+    check(
+        &h,
+        &model(&[("b", ALPHA, D1), ("c", ALPHA, D2)]),
+        "largest moved",
+    )
+    .await;
+
+    // A report moves to another group, and one has no date.
+    h.run(&[Put("c", BETA, D2), Put("d", ALPHA, None)]).await;
+    check(
+        &h,
+        &model(&[("b", ALPHA, D1), ("c", BETA, D2), ("d", ALPHA, None)]),
+        "moved and undated",
+    )
+    .await;
+
+    // Groups with nothing left go away; ones with only undated reports stay.
+    h.run(&[Delete("b"), Delete("c")]).await;
+    check(&h, &model(&[("d", ALPHA, None)]), "only undated").await;
+    h.run(&[Delete("d")]).await;
+    check(&h, &model(&[]), "empty").await;
+}
+
+#[tokio::test]
+async fn a_view_of_tracked_values_added_later_is_filled() {
+    let state = temp_state("late-stats");
+    let mut h = Harness::with(Engine::open(config(&state, &[ITEMS])).await.unwrap()).await;
+    h.run(&[Put("a", ALPHA, D1), Put("b", ALPHA, D3), Put("c", BETA, D2)])
+        .await;
+    h.run(&[Delete("a")]).await;
+    let a = h.a.clone();
+    drop(h);
+
+    let engine = Engine::open(config(&state, &[ITEMS, BY_LABEL]))
+        .await
+        .unwrap();
+    let mut h = Harness {
+        a,
+        ..Harness::with(engine).await
+    };
+    h.engine.prepare_sink("a", &*h.a).await.unwrap();
+    h.deliver().await;
+    check(&h, &model(&[("b", ALPHA, D3), ("c", BETA, D2)]), "filled").await;
+    h.run(&[Delete("b")]).await;
+    check(&h, &model(&[("c", BETA, D2)]), "kept up").await;
+    clean(&state);
+}
+
+#[test]
+fn aggregate_functions_are_checked() {
+    let with = |aggregate: &str| {
+        let view = format!(
+            "\n  - name: v\n    from: item\n    group_by:\n      - {{name: g, expr: label}}\n    aggregates:\n      - {{name: x, {aggregate}}}"
+        );
+        Config::parse(&yaml(":memory:", &[&view]))
+    };
+    assert!(with("min: created, type: timestamp").is_ok());
+    assert!(with("max: label, type: text").is_ok());
+    assert!(with("avg: owner_id").is_ok());
+    assert!(with("count_distinct: owner_id").is_ok());
+    // The smallest of a column has the column's type, which has to be said.
+    assert!(with("min: created").is_err());
+    // One function each.
+    assert!(with("min: created, max: created, type: text").is_err());
+    assert!(with("count: id, avg: id").is_err());
+    assert!(with("avg: id, type: text").is_err());
+}
+
+/// A real keeps every digit on its way to a sink, not the 15 that SQLite's JSON writes.
+#[tokio::test]
+async fn reals_reach_sinks_exactly() {
+    let mut h = Harness::new(&[BY_LABEL]).await;
+    h.run(&[
+        Put("a", ALPHA, Some("2026-01-01")),
+        Put("b", ALPHA, Some("2026-01-01")),
+        Put("c", ALPHA, Some("2026-01-02")),
+    ])
+    .await;
+    // The average day is 4/3, a repeating fraction.
+    let expected = 4.0_f64 / 3.0;
+    let rows = h.a.rows("stats");
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0][4], Real(expected), "{:?}", rows[0]);
+    assert_eq!(
+        h.engine.view_rows("stats").await.unwrap()[0][4],
+        Real(expected)
+    );
+}
+
+#[test]
+fn batch_size_is_checked_and_inherited() {
+    let with = |feed: &str| {
+        Config::parse(
+            &yaml(":memory:", &[ITEMS]).replace("  - id: item\n", &format!("  - id: item\n{feed}")),
+        )
+    };
+    assert_eq!(with("").unwrap().feeds[0].batch_size, 1000);
+    assert_eq!(
+        with("    batch_size: 250\n").unwrap().feeds[0].batch_size,
+        250
+    );
+    assert!(with("    batch_size: 0\n").is_err());
+    assert!(with("    batch_size: 50001\n").is_err());
+}
+
+#[tokio::test]
+async fn an_extreme_held_twice_survives_losing_one_holder() {
+    let mut h = Harness::new(&[BY_LABEL]).await;
+    h.run(&[
+        Put("a", ALPHA, D1),
+        Put("b", ALPHA, D1),
+        Put("c", ALPHA, D3),
+    ])
+    .await;
+    h.run(&[Delete("a")]).await;
+    check(
+        &h,
+        &model(&[("b", ALPHA, D1), ("c", ALPHA, D3)]),
+        "one holder left",
+    )
+    .await;
+    // A value in the middle going away changes neither end.
+    h.run(&[Put("d", ALPHA, D2)]).await;
+    h.run(&[Delete("d")]).await;
+    check(
+        &h,
+        &model(&[("b", ALPHA, D1), ("c", ALPHA, D3)]),
+        "middle gone",
+    )
+    .await;
+    // The largest moves up, then the old one is deleted.
+    h.run(&[Put("c", ALPHA, Some("2026-04-01"))]).await;
+    check(
+        &h,
+        &model(&[("b", ALPHA, D1), ("c", ALPHA, Some("2026-04-01"))]),
+        "moved up",
+    )
+    .await;
+    // A new document beats the stored largest without removing anything.
+    h.run(&[Put("e", ALPHA, Some("2026-05-01"))]).await;
+    check(
+        &h,
+        &model(&[
+            ("b", ALPHA, D1),
+            ("c", ALPHA, Some("2026-04-01")),
+            ("e", ALPHA, Some("2026-05-01")),
+        ]),
+        "new largest",
+    )
+    .await;
+    h.run(&[Delete("b"), Delete("c"), Delete("e")]).await;
+    check(&h, &model(&[]), "empty").await;
 }

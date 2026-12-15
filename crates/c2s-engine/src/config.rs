@@ -23,6 +23,8 @@ pub struct Feed {
     pub id: String,
     /// The environment variable holding the CouchDB URL. Default `CONN_STR`.
     pub url_env: Option<String>,
+    /// How many changes to ask CouchDB for at a time. Default 1000.
+    pub batch_size: u32,
     pub selector: String,
     /// The ids of its sources.
     pub sources: Vec<String>,
@@ -108,6 +110,35 @@ pub struct Aggregate {
 pub enum Function {
     Count(String),
     Sum(String),
+    /// These four keep state of their own, see `aggregate`.
+    Min(String),
+    Max(String),
+    CountDistinct(String),
+    Avg(String),
+}
+
+impl Function {
+    pub fn name(&self) -> &'static str {
+        match self {
+            Function::Count(_) => "count",
+            Function::Sum(_) => "sum",
+            Function::Min(_) => "min",
+            Function::Max(_) => "max",
+            Function::CountDistinct(_) => "count_distinct",
+            Function::Avg(_) => "avg",
+        }
+    }
+
+    pub fn expr(&self) -> &str {
+        match self {
+            Function::Count(e)
+            | Function::Sum(e)
+            | Function::Min(e)
+            | Function::Max(e)
+            | Function::CountDistinct(e)
+            | Function::Avg(e) => e,
+        }
+    }
 }
 
 impl Source {
@@ -193,10 +224,8 @@ impl View {
                 "aggregates": aggregates
                     .iter()
                     .map(|a| {
-                        let (function, expr) = match &a.function {
-                            Function::Count(e) => ("count", e),
-                            Function::Sum(e) => ("sum", e),
-                        };
+                        let function = a.function.name();
+                        let expr = a.function.expr();
                         json!([a.name, function, expr, a.filter, format!("{:?}", a.ty)])
                     })
                     .collect::<Vec<_>>(),
@@ -226,6 +255,7 @@ fn default_state() -> String {
 struct RawFeed {
     id: String,
     url_env: Option<String>,
+    batch_size: Option<u32>,
     /// Takes the selector and sources of another feed.
     like: Option<String>,
     selector: Option<String>,
@@ -289,6 +319,10 @@ struct RawAggregate {
     name: String,
     count: Option<String>,
     sum: Option<String>,
+    min: Option<String>,
+    max: Option<String>,
+    count_distinct: Option<String>,
+    avg: Option<String>,
     #[serde(rename = "where")]
     filter: Option<String>,
     r#type: Option<String>,
@@ -356,6 +390,14 @@ fn fields_of(owner: &str, raw: Vec<RawField>) -> Result<Vec<Field>, String> {
         .collect()
 }
 
+fn batch_size(feed: &str, given: Option<u32>) -> Result<u32, String> {
+    match given {
+        None => Ok(1000),
+        Some(n) if (1..=50_000).contains(&n) => Ok(n),
+        Some(_) => Err(format!("feed {feed}: `batch_size` must be from 1 to 50000")),
+    }
+}
+
 fn feeds_and_sources(raw: Vec<RawFeed>) -> Result<(Vec<Feed>, Vec<Source>), String> {
     let (likes, own): (Vec<_>, Vec<_>) = raw.into_iter().partition(|f| f.like.is_some());
     let mut feeds = Vec::new();
@@ -396,6 +438,7 @@ fn feeds_and_sources(raw: Vec<RawFeed>) -> Result<(Vec<Feed>, Vec<Source>), Stri
             }
         }
         feeds.push(Feed {
+            batch_size: batch_size(&f.id, f.batch_size)?,
             id: f.id,
             url_env: f.url_env,
             selector,
@@ -411,10 +454,10 @@ fn feeds_and_sources(raw: Vec<RawFeed>) -> Result<(Vec<Feed>, Vec<Source>), Stri
                 f.id
             ));
         }
-        let (selector, ids) = feeds
+        let (selector, ids, inherited) = feeds
             .iter()
             .find(|x| x.id == target)
-            .map(|x| (x.selector.clone(), x.sources.clone()))
+            .map(|x| (x.selector.clone(), x.sources.clone(), x.batch_size))
             .ok_or_else(|| {
                 format!(
                     "feed {}: `like` names {target}, which is not a feed with its own definition",
@@ -424,9 +467,14 @@ fn feeds_and_sources(raw: Vec<RawFeed>) -> Result<(Vec<Feed>, Vec<Source>), Stri
         for source in sources.iter_mut().filter(|s| ids.contains(&s.id)) {
             source.feeds.push(f.id.clone());
         }
+        let batch_size = match f.batch_size {
+            Some(_) => batch_size(&f.id, f.batch_size)?,
+            None => inherited,
+        };
         feeds.push(Feed {
             id: f.id,
             url_env: f.url_env,
+            batch_size,
             selector,
             sources: ids,
         });
@@ -568,13 +616,35 @@ fn view(raw: RawView, sources: &[Source], sinks: &[&str]) -> Result<View, String
             let aggregates = aggregates
                 .into_iter()
                 .map(|a| {
-                    let (function, default) = match (a.count, a.sum) {
-                        (Some(e), None) => (Function::Count(e), ColumnType::Integer),
-                        (None, Some(e)) => (Function::Sum(e), ColumnType::Real),
-                        _ => return Err(format!("{} needs one of `count` or `sum`", a.name)),
+                    let given = [
+                        a.count.map(Function::Count),
+                        a.sum.map(Function::Sum),
+                        a.min.map(Function::Min),
+                        a.max.map(Function::Max),
+                        a.count_distinct.map(Function::CountDistinct),
+                        a.avg.map(Function::Avg),
+                    ];
+                    let mut given = given.into_iter().flatten();
+                    let function = match (given.next(), given.next()) {
+                        (Some(function), None) => function,
+                        _ => {
+                            return Err(format!(
+                                "{} needs exactly one of `count`, `sum`, `min`, `max`, `count_distinct` or `avg`",
+                                a.name
+                            ))
+                        }
                     };
-                    let ty = a.r#type.as_deref().map_or(Ok(default), column_type)?;
-                    if !matches!(ty, ColumnType::Integer | ColumnType::Real) {
+                    let numeric = !matches!(function, Function::Min(_) | Function::Max(_));
+                    let ty = match (&a.r#type, &function) {
+                        (Some(name), _) => column_type(name)?,
+                        // The smallest of a column has that column's type.
+                        (None, Function::Min(_) | Function::Max(_)) => {
+                            return Err(format!("{} needs a `type`", a.name))
+                        }
+                        (None, Function::Count(_) | Function::CountDistinct(_)) => ColumnType::Integer,
+                        (None, _) => ColumnType::Real,
+                    };
+                    if numeric && !matches!(ty, ColumnType::Integer | ColumnType::Real) {
                         return Err(format!("{} must be integer or real", a.name));
                     }
                     Ok(Aggregate {
