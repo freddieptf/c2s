@@ -14,7 +14,7 @@ use Value::{Integer, Null, Real, Text};
 // ---- an in-memory sink, checked against the shared contract ----
 
 #[derive(Default)]
-struct MemorySink {
+pub(crate) struct MemorySink {
     views: StdMutex<HashMap<String, MemView>>,
     down: AtomicBool,
     /// Calls that reached a view, and the changes they carried.
@@ -28,7 +28,7 @@ struct MemView {
 }
 
 impl MemorySink {
-    fn rows(&self, view: &str) -> Vec<Vec<Value>> {
+    pub(crate) fn rows(&self, view: &str) -> Vec<Vec<Value>> {
         let mut rows = self.views.lock().unwrap()[view].rows.clone();
         rows.sort_by_key(|r| format!("{r:?}"));
         rows
@@ -303,7 +303,7 @@ impl Harness {
     }
 }
 
-fn sorted(mut rows: Vec<Vec<Value>>) -> Vec<Vec<Value>> {
+pub(crate) fn sorted(mut rows: Vec<Vec<Value>>) -> Vec<Vec<Value>> {
     rows.sort_by_key(|r| format!("{r:?}"));
     rows
 }
@@ -1106,11 +1106,15 @@ fn the_example_config_is_valid() {
     .unwrap();
     let config = Config::parse(&text).unwrap();
     assert_eq!(config.sinks.len(), 2);
-    assert_eq!(config.views.len(), 3);
-    assert_eq!(config.sources.len(), 2);
+    assert_eq!(config.views.len(), 4);
+    assert_eq!(config.sources.len(), 3);
 
-    // The commented-out second feed works once it is switched on.
+    // The commented-out second feed works once it is switched on, without
+    // the join, which needs sources of one feed.
     let on = text
+        .split("  # A join")
+        .next()
+        .unwrap()
         .replace("  # - id: secondary", "  - id: secondary")
         .replace(
             "  #   url_env: SECONDARY_CONN_STR",

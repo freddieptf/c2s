@@ -9,6 +9,7 @@
 
 mod aggregate;
 pub mod config;
+mod join;
 
 use std::fmt;
 use std::sync::Arc;
@@ -237,10 +238,7 @@ impl Engine {
         }
 
         for view in &self.config.views {
-            let source = self
-                .config
-                .source(&view.source)
-                .expect("checked when parsing");
+            let source = &view.input;
             let key = format!("def:view:{}", view.name);
             let definition = view.definition(source);
             match self.meta(&key).await? {
@@ -257,16 +255,16 @@ impl Engine {
                     // and its sinks start from a snapshot.
                     let tx = self.conn.transaction().await?;
                     create_view_table(&tx, view, source).await?;
+                    if let Some(join) = &view.join {
+                        let (left, right) = self.sides(view, join);
+                        for statement in join::indexes(&view.name, left, right, join) {
+                            tx.execute(&statement, ()).await?;
+                        }
+                    }
                     if current > 0 {
-                        tx.execute(
-                            &format!(
-                                "CREATE TEMP TABLE _changes AS SELECT 1 AS _weight, _id, {} FROM {}",
-                                names(&source.fields.iter().map(|f| f.name.as_str()).collect::<Vec<_>>()),
-                                feed_table(&source.id)
-                            ),
-                            (),
-                        )
-                        .await?;
+                        for statement in self.stored_rows(view) {
+                            tx.execute(&statement, ()).await?;
+                        }
                         apply_view(&tx, view, source, None).await?;
                         tx.execute("DROP TABLE _changes", ()).await?;
                     }
@@ -285,6 +283,26 @@ impl Engine {
             }
         }
         Ok(())
+    }
+
+    /// The two sources of a join view.
+    fn sides(&self, view: &View, join: &config::Join) -> (&Source, &Source) {
+        let find = |id: &str| self.config.source(id).expect("checked when parsing");
+        (find(&view.source), find(&join.source))
+    }
+
+    /// Statements that make `_changes` of every row a view's input has now.
+    fn stored_rows(&self, view: &View) -> Vec<String> {
+        let Some(join) = &view.join else {
+            let fields: Vec<&str> = view.input.fields.iter().map(|f| f.name.as_str()).collect();
+            return vec![format!(
+                "CREATE TEMP TABLE _changes AS SELECT 1 AS _weight, _id, {} FROM {}",
+                names(&fields),
+                feed_table(&view.input.id)
+            )];
+        };
+        let (left, right) = self.sides(view, join);
+        join::all_rows(left, right, join)
     }
 
     /// The source position to resume a feed from.
@@ -409,8 +427,15 @@ impl Engine {
                         .await
                         .map_err(|e| fail(&statement, e))?;
                 }
-                for view in self.config.views.iter().filter(|v| v.source == source.id) {
-                    apply_view(&tx, view, source, Some(number)).await?;
+                for view in self.config.views.iter().filter(|v| reads(v, &source.id)) {
+                    match &view.join {
+                        None => apply_view(&tx, view, source, Some(number)).await?,
+                        Some(join) => {
+                            let (left, right) = self.sides(view, join);
+                            apply_joined(&tx, view, (left, right, join), &source.id, number)
+                                .await?;
+                        }
+                    }
                 }
             }
             for temp in ["_new", "_changes"] {
@@ -439,11 +464,7 @@ impl Engine {
     pub async fn view_rows(&self, view: &str) -> Result<Vec<Vec<Value>>, EngineError> {
         let _guard = self.lock.lock().await;
         let view = self.view(view)?;
-        let schema = view.schema(
-            self.config
-                .source(&view.source)
-                .expect("checked when parsing"),
-        );
+        let schema = view.schema(&view.input);
         self.rows_of(view, &schema).await
     }
 
@@ -485,10 +506,7 @@ impl Engine {
             .views
             .iter()
             .filter(|v| v.sinks.iter().any(|s| s == sink))
-            .map(|v| {
-                let source = self.config.source(&v.source).expect("checked when parsing");
-                (v, v.schema(source))
-            })
+            .map(|v| (v, v.schema(&v.input)))
             .collect()
     }
 
@@ -783,6 +801,37 @@ async fn create_view_table(
     Ok(())
 }
 
+/// Whether the changes of a source reach the view: it reads the source, or
+/// joins it.
+fn reads(view: &View, source: &str) -> bool {
+    view.source == source || view.join.as_ref().is_some_and(|j| j.source == source)
+}
+
+/// Folds the changes of one side of a join into a view. They are turned into
+/// changes of the joined rows first, which stand in for `_changes` meanwhile.
+async fn apply_joined(
+    conn: &Connection,
+    view: &View,
+    (left, right, join): (&Source, &Source, &config::Join),
+    changed: &str,
+    batch: u64,
+) -> Result<(), EngineError> {
+    let statements = match changed == left.id {
+        true => join::from_left(left, right, join),
+        false => join::from_right(left, right, join),
+    };
+    conn.execute("ALTER TABLE _changes RENAME TO _side", ())
+        .await?;
+    for statement in statements {
+        run(conn, view, &statement).await?;
+    }
+    apply_view(conn, view, &view.input, Some(batch)).await?;
+    conn.execute("DROP TABLE _changes", ()).await?;
+    conn.execute("ALTER TABLE _side RENAME TO _changes", ())
+        .await?;
+    Ok(())
+}
+
 /// Folds `_changes` (weight -1 for old rows, +1 for new ones) into a view,
 /// and records the output rows that changed. `batch` is `None` when filling a
 /// new view, which has no outbox: its sinks start from a snapshot.
@@ -873,5 +922,7 @@ async fn run(conn: &Connection, view: &View, statement: &str) -> Result<(), Engi
     Ok(())
 }
 
+#[cfg(test)]
+mod join_tests;
 #[cfg(test)]
 mod tests;

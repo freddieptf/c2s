@@ -96,7 +96,8 @@ A feed that is `like` another has nothing but `id`, `like` and `url_env`. The tw
 | Key | Meaning |
 |---|---|
 | `name` | View and table name. |
-| `from` | Source id. |
+| `from` | Source id. With a `join`, the left source. |
+| `join` | Optional. Joins another source to `from`. See *Joins*. |
 | `sinks` | Sink ids that receive the view. Default all. An empty list keeps the view only in the state file. |
 
 A view is a copy or an aggregate.
@@ -114,6 +115,36 @@ A view is a copy or an aggregate.
 |---|---|
 | `group_by[]` | Required. `name`, `expr` (SQLite expression over the source's field names), and optional `type` (default `text`). |
 | `aggregates[]` | Required. See below. |
+
+### Joins
+
+`join` puts each row of `from` next to the row of another source that has the same values in some fields. It works for copy and aggregate views.
+
+| Key | Meaning |
+|---|---|
+| `source` | The right source. Not the same as `from`. |
+| `on` | Required. Pairs of `left field: right field` that must be equal. They must have the same type. A NULL never matches. |
+| `kind` | `inner` (default) keeps only rows that have a match. `left` keeps every left row, with NULL for the right source's fields when nothing matches. |
+
+In the view, the left source's fields keep their names and the right source's are named `<source>__<field>`, for instance `owner__name`. Use these names in `fields`, `key`, and in the expressions of `group_by` and aggregates.
+
+```yaml
+- name: item_owner
+  from: item
+  join: { source: owner, kind: left, on: { owner_id: id } }
+  fields: [id, label, owner__name]
+  key: [id]
+```
+
+The two sources can come from the same feed or from different ones. A change on either side updates the view: renaming an owner updates every row of its items, and an item that is pointed at another owner moves. With a `left` join, a row switches between matched and unmatched as owners come and go.
+
+- A copy view's `key` has to identify one row of the join. If an item can match several owners, include the right side's key as well, or the second match is rejected as a duplicate.
+- With a `left` join, `key` can only use fields of the left source, since the right side may be missing.
+- `min` and `max` are not supported over a join. `count`, `sum`, `avg` and `count_distinct` are.
+- Sources filled by several feeds (`like`) cannot be joined.
+- One join per view, between two sources. Joining three or more is not supported.
+- Each side is kept indexed on its join fields, which uses some extra space in the state file.
+- Adding a join view to existing state fills it from the stored rows.
 
 **`aggregates[]`**
 

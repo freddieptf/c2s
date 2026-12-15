@@ -48,12 +48,22 @@ feeds:
           - name: owner_id
             expr: doc->'data'->>'owner_id'
             type: text
+      - id: owner
+        where: doc->>'type' = 'owner'
+        fields:
+          - name: id
+            expr: doc->>'_id'
+            type: text
+          - name: name
+            expr: doc->>'name'
+            type: text
 
   # Another database with the same types of documents. It reads from its own
   # address and fills the same sources, whose rows then also have a `feed`
   # column, because ids can repeat between databases. Copy views of such a
   # source need `feed` in their key. To try it, remove the "#" marks and add
-  # `feed` to the key of the item view below.
+  # `feed` to the key of the item view below. Joins need sources filled by one
+  # feed, so also remove the item_owner view at the end.
   # - id: secondary
   #   url_env: SECONDARY_CONN_STR
   #   like: primary
@@ -91,3 +101,16 @@ views:
   - name: entries
     from: entry
     key: [id]
+
+  # A join: each item with its owner. `kind: left` keeps items that have no
+  # owner, with NULL for the owner's fields (the default, `inner`, drops them).
+  # The right source's fields are named <source>__<field> in the view.
+  - name: item_owner
+    from: item # the left source
+    join:
+      source: owner
+      kind: left
+      on: { owner_id: id } # item.owner_id = owner.id
+    fields: [id, label, owner__name]
+    key: [id] # with a left join, only fields of the left source
+    sinks: [local]

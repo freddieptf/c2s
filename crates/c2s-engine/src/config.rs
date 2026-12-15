@@ -71,11 +71,42 @@ pub enum SinkKind {
 #[derive(Clone, Debug)]
 pub struct View {
     pub name: String,
-    /// The source the view reads from.
+    /// The source the view reads from. With a join, the left one.
     pub source: String,
+    pub join: Option<Join>,
+    /// What the view's expressions and columns refer to: the source, or for a
+    /// join the left source's fields followed by the right source's, named
+    /// `<right source>__<field>`.
+    pub input: Source,
     /// The sinks that receive the view.
     pub sinks: Vec<String>,
     pub kind: ViewKind,
+}
+
+/// Rows of the view's source, each with the row of another source that holds
+/// the same values in the `on` fields.
+#[derive(Clone, Debug)]
+pub struct Join {
+    /// The right source.
+    pub source: String,
+    pub kind: JoinKind,
+    /// Pairs of a left field and the right field it must equal.
+    pub on: Vec<(String, String)>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum JoinKind {
+    /// Only rows that have a match.
+    Inner,
+    /// Every left row, with NULL for the right fields when nothing matches.
+    Left,
+}
+
+impl Join {
+    /// The name the right source's field has in the joined row.
+    pub fn field_name(&self, field: &str) -> String {
+        format!("{}__{field}", self.source)
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -231,7 +262,11 @@ impl View {
                     .collect::<Vec<_>>(),
             }),
         };
-        json!({ "feed": source.definition(), "kind": kind }).to_string()
+        let mut definition = json!({ "feed": source.definition(), "kind": kind });
+        if let Some(join) = &self.join {
+            definition["join"] = json!([join.source, format!("{:?}", join.kind), join.on]);
+        }
+        definition.to_string()
     }
 }
 
@@ -303,6 +338,17 @@ struct RawView {
     // aggregate views
     group_by: Option<Vec<RawGroupKey>>,
     aggregates: Option<Vec<RawAggregate>>,
+    join: Option<RawJoin>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawJoin {
+    source: String,
+    /// `inner` or `left`. Default `inner`.
+    kind: Option<String>,
+    /// Left field: right field.
+    on: std::collections::BTreeMap<String, String>,
 }
 
 #[derive(Deserialize)]
@@ -551,11 +597,79 @@ fn sink(raw: RawSink) -> Result<SinkConfig, String> {
     Ok(SinkConfig { id: raw.id, kind })
 }
 
+/// The right source joined to the left one, and the source the view's
+/// expressions refer to.
+fn join_input(
+    view: &str,
+    left: &Source,
+    raw: RawJoin,
+    sources: &[Source],
+) -> Result<(Join, Source), String> {
+    let right = sources
+        .iter()
+        .find(|s| s.id == raw.source)
+        .ok_or("`join.source` is not a known source")?;
+    if right.id == left.id {
+        return Err("a source cannot be joined to itself".into());
+    }
+    if left.shared() || right.shared() {
+        return Err("joins do not support sources filled by several feeds".into());
+    }
+    let kind = match raw.kind.as_deref() {
+        None | Some("inner") => JoinKind::Inner,
+        Some("left") => JoinKind::Left,
+        Some(other) => {
+            return Err(format!(
+                "unknown join kind {other:?}, expected inner or left"
+            ))
+        }
+    };
+    if raw.on.is_empty() {
+        return Err("`join.on` must name at least one field".into());
+    }
+    let mut on = Vec::new();
+    for (l, r) in raw.on {
+        let (Some(lf), Some(rf)) = (left.field(&l), right.field(&r)) else {
+            return Err(format!("`join.on` has unknown fields {l} and {r}"));
+        };
+        if lf.ty != rf.ty {
+            return Err(format!(
+                "`join.on` compares {l} and {r}, which differ in type"
+            ));
+        }
+        on.push((l, r));
+    }
+    let join = Join {
+        source: right.id.clone(),
+        kind,
+        on,
+    };
+    let right_fields = right.fields.iter().map(|f| Field {
+        name: join.field_name(&f.name),
+        ..f.clone()
+    });
+    let input = Source {
+        id: format!("{view}__joined"),
+        feeds: vec![],
+        filter: None,
+        fields: left.fields.iter().cloned().chain(right_fields).collect(),
+    };
+    Ok((join, input))
+}
+
 fn view(raw: RawView, sources: &[Source], sinks: &[&str]) -> Result<View, String> {
-    let feed = sources
+    let left = sources
         .iter()
         .find(|s| s.id == raw.from)
         .ok_or("`from` is not a known source")?;
+    let (join, joined) = match raw.join {
+        Some(j) => {
+            let (join, input) = join_input(&raw.name, left, j, sources)?;
+            (Some(join), Some(input))
+        }
+        None => (None, None),
+    };
+    let feed = joined.as_ref().unwrap_or(left);
     let targets = match raw.sinks {
         Some(ids) => {
             if let Some(unknown) = ids.iter().find(|id| !sinks.contains(&id.as_str())) {
@@ -587,6 +701,15 @@ fn view(raw: RawView, sources: &[Source], sinks: &[&str]) -> Result<View, String
                     "`key` must include `feed`, as ids can repeat between the feeds that fill {}",
                     feed.id
                 ));
+            }
+            // The right side of a left join can be missing, which a key cannot be.
+            let on_the_right = |k: &String| left.field(k).is_none();
+            if join.as_ref().is_some_and(|j| j.kind == JoinKind::Left)
+                && key.iter().any(on_the_right)
+            {
+                return Err(
+                    "with a left join, `key` can only use fields of the left source".into(),
+                );
             }
             ViewKind::Copy { columns, key }
         }
@@ -662,9 +785,21 @@ fn view(raw: RawView, sources: &[Source], sinks: &[&str]) -> Result<View, String
         }
         _ => return Err("`group_by` and `aggregates` go together".into()),
     };
+    if join.is_some() {
+        if let ViewKind::Aggregate { aggregates, .. } = &kind {
+            if aggregates
+                .iter()
+                .any(|a| matches!(a.function, Function::Min(_) | Function::Max(_)))
+            {
+                return Err("`min` and `max` are not supported over a join".into());
+            }
+        }
+    }
     Ok(View {
         name: raw.name,
         source: raw.from,
+        join,
+        input: feed.clone(),
         sinks: targets,
         kind,
     })
