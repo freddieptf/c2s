@@ -984,3 +984,15 @@ fn config_rejects_mistakes() {
         other => panic!("{other:?}"),
     }
 }
+
+#[test]
+fn the_example_config_is_valid() {
+    let text = std::fs::read_to_string(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../stream.example.yml"
+    ))
+    .unwrap();
+    let config = Config::parse(&text).unwrap();
+    assert_eq!(config.sinks.len(), 2);
+    assert_eq!(config.views.len(), 2);
+}

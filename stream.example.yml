@@ -1,0 +1,57 @@
+# Copy to stream.yml and edit. Run: CONN_STR=<couchdb url> c2s stream.yml
+
+# Where the engine keeps its own state (one projected row per document,
+# view tables, outbox, positions). Default: c2s-state.sqlite
+state: c2s-state.sqlite
+
+sinks:
+  - id: local
+    type: sqlite
+    path: out.sqlite
+  - id: warehouse
+    type: postgres
+    url_env: PG_URL # the connection string is read from this variable
+    schema: c2s # default: public
+
+feeds:
+  - id: death_report
+    # Body of the _changes request, as JSON.
+    selector: |
+      { "selector": { "form": "death_report" } }
+    # Columns stored per document. `expr` is an SQLite expression over `doc`.
+    fields:
+      - name: id
+        expr: doc->>'_id'
+        type: text
+      - name: patient_id
+        expr: doc->'fields'->>'patient_id'
+        type: text
+      - name: date_of_death
+        expr: doc->'fields'->'group_death'->>'date_of_death'
+        type: timestamp
+      - name: place_of_death
+        expr: doc->'fields'->'group_death'->>'place_of_death'
+        type: text
+
+views:
+  # A copy: one row per document.
+  - name: death_report
+    from: death_report
+    key: [id]
+    fields: [id, patient_id, date_of_death, place_of_death] # default: all
+    sinks: [local, warehouse] # default: all sinks
+
+  # An aggregate: counts and sums per group.
+  - name: deaths_by_month
+    from: death_report
+    sinks: [warehouse]
+    group_by:
+      - name: month
+        expr: strftime('%Y-%m', date_of_death)
+    aggregates:
+      - name: home_deaths
+        count: patient_id
+        where: place_of_death = 'home'
+      - name: hf_deaths
+        count: patient_id
+        where: place_of_death = 'health_facility'

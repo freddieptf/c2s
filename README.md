@@ -7,11 +7,6 @@ CouchDB _changes ─▶ source ─▶ engine ─▶ outbox ─▶ sinks (SQLite,
                               (one SQLite transaction per batch)
 ```
 
-- The engine keeps one small row per document: only the `fields` you declare, not the JSON.
-- A changed document's old row counts as -1 and its new row as +1. Views are updated from those weights, so a batch costs in proportion to its size, not the size of the history.
-- Each view's changed output rows go to an outbox. Every sink reads it at its own pace and keeps its own position, so one slow or broken sink does not hold up the others.
-- A sink that is new, or that lost its data, gets a snapshot of the view.
-
 ## Run
 
 ```
@@ -22,12 +17,82 @@ Credentials are sent as basic auth and never logged. Keep passwords out of `stre
 
 ## Config
 
-See `stream.yml`. Feeds select documents and declare `fields`, each an SQLite expression over `doc` with a type (`text`, `integer`, `real`, `boolean`, `timestamp`). Views are either:
+Copy `stream.example.yml` to `stream.yml` (ignored by git) and edit it. Unknown keys are rejected. Names of feeds, sinks, views, fields and columns use letters, digits and `_`, start with a letter, and are unique.
 
-- a copy: one row per document, with a `key`; or
-- an aggregate: `group_by` expressions and `count` / `sum` aggregates, each with an optional `where`.
+**Top level**
 
-Editing a feed or view after its state was built is refused at startup, because the stored rows would no longer match. Add a new view instead; it is filled from the stored rows.
+| Key | Meaning |
+|---|---|
+| `state` | Path of the engine's own SQLite file. Default `c2s-state.sqlite`. |
+| `sinks` | Output sinks. |
+| `feeds` | What to read from CouchDB. |
+| `views` | Tables to maintain. |
+
+**`sinks[]`**
+
+| Key | Meaning |
+|---|---|
+| `id` | Name used by `views[].sinks`. |
+| `type` | `sqlite` or `postgres`. |
+| `path` | `sqlite` only. File to write. |
+| `url_env` | `postgres` only. Name of the environment variable holding the connection URL. |
+| `schema` | `postgres` only. Default `public`. |
+
+**`feeds[]`**
+
+| Key | Meaning |
+|---|---|
+| `id` | Feed name. |
+| `selector` | JSON body of the `_changes` request, usually `{"selector": {...}}`. |
+| `fields[]` | Columns stored for each document. |
+
+**`feeds[].fields[]`**
+
+| Key | Meaning |
+|---|---|
+| `name` | Column name. |
+| `expr` | SQLite expression over `doc`, the document JSON. For example `doc->'fields'->>'patient_id'`. |
+| `type` | `text`, `integer`, `real`, `boolean` or `timestamp`. |
+
+Timestamps are read as `YYYY-MM-DD`, with an optional time (`HH:MM[:SS[.fff]]`, after a space or `T`) and an optional trailing `Z`. Other zone offsets are refused. Sinks store them as `YYYY-MM-DD HH:MM:SS[.fff]`.
+
+**`views[]`** (all views)
+
+| Key | Meaning |
+|---|---|
+| `name` | View and table name. |
+| `from` | Feed id. |
+| `sinks` | Sink ids that receive the view. Default all. An empty list keeps the view only in the state file. |
+
+A view is a copy or an aggregate.
+
+*Copy: one row per document*
+
+| Key | Meaning |
+|---|---|
+| `key` | Required. Columns that identify a row, such as `[id]`. |
+| `fields` | Columns to include, from the feed's fields. Default all. |
+
+*Aggregate: one row per group*
+
+| Key | Meaning |
+|---|---|
+| `group_by[]` | Required. `name`, `expr` (SQLite expression over the feed's field names), and optional `type` (default `text`). |
+| `aggregates[]` | Required. See below. |
+
+**`aggregates[]`**
+
+| Key | Meaning |
+|---|---|
+| `name` | Column name. |
+| `count` | Expression. Counts documents where it is not NULL. |
+| `sum` | Expression. Sums it over documents. |
+| `where` | Optional condition. Only matching documents count. |
+| `type` | `integer` or `real`. Default `integer` for `count`, `real` for `sum`. |
+
+Give each aggregate exactly one of `count` or `sum`. Groups with no documents left are removed.
+
+Editing a feed or view after its state was built is refused at startup, because the stored rows would no longer match. Add a new view instead; it is filled from the stored rows. Changing a view's `sinks` is allowed.
 
 ## Crates
 
