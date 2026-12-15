@@ -29,7 +29,6 @@ async fn run() -> Result<(), String> {
     let path = env::args().nth(1).unwrap_or_else(|| "stream.yml".into());
     let text = fs::read_to_string(&path).map_err(|e| format!("cannot read {path}: {e}"))?;
     let config = Config::parse(&text).map_err(|e| format!("{path}: {e}"))?;
-    let conn = env::var("CONN_STR").map_err(|_| "CONN_STR is not set".to_string())?;
 
     let engine = Arc::new(
         Engine::open(config.clone())
@@ -51,6 +50,10 @@ async fn run() -> Result<(), String> {
             .await
             .map_err(|e| e.to_string())?
             .unwrap_or_else(|| "0".into());
+        // The address holds a password, so it comes from the environment.
+        let url_env = feed.url_env.as_deref().unwrap_or("CONN_STR");
+        let conn =
+            env::var(url_env).map_err(|_| format!("feed {}: {url_env} is not set", feed.id))?;
         let source = CouchSource::new(&conn, &feed.selector)
             .map_err(|e| format!("feed {}: {e}", feed.id))?;
         let (mut batches, _task) = source.spawn(since.clone(), 2);

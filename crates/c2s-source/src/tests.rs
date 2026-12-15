@@ -63,7 +63,7 @@ impl FakeCouch {
     }
 
     fn url(&self, userinfo: &str) -> String {
-        format!("http://{userinfo}{}/medic", self.addr)
+        format!("http://{userinfo}{}/db", self.addr)
     }
 
     fn reply(&self, status: u16, body: serde_json::Value) {
@@ -131,7 +131,7 @@ async fn read_request(socket: &mut tokio::net::TcpStream) -> Request {
 
 fn row(id: &str, rev: &str) -> serde_json::Value {
     json!({"id": id, "seq": "x", "changes": [{"rev": rev}],
-           "doc": {"_id": id, "_rev": rev, "form": "death_report"}})
+           "doc": {"_id": id, "_rev": rev, "type": "item"}})
 }
 
 fn fast() -> Timing {
@@ -143,7 +143,7 @@ fn fast() -> Timing {
     }
 }
 
-const SELECTOR: &str = r#"{"selector": {"form": "death_report"}}"#;
+const SELECTOR: &str = r#"{"selector": {"type": "item"}}"#;
 
 #[tokio::test]
 async fn asks_for_documents_with_the_changes() {
@@ -156,7 +156,7 @@ async fn asks_for_documents_with_the_changes() {
 
     let request = &couch.requests()[0];
     assert_eq!(request.method, "POST");
-    assert_eq!(request.path, "/medic/_changes");
+    assert_eq!(request.path, "/db/_changes");
     assert_eq!(request.query["filter"], "_selector");
     assert_eq!(request.query["include_docs"], "true");
     assert_eq!(request.query["feed"], "longpoll");
@@ -202,7 +202,7 @@ async fn returns_documents_revisions_and_the_new_position() {
     assert_eq!(batch.changes[0].id, "a");
     assert_eq!(batch.changes[0].rev, "2-aa");
     assert!(!batch.changes[0].deleted);
-    assert_eq!(batch.changes[0].doc["form"], "death_report");
+    assert_eq!(batch.changes[0].doc["type"], "item");
     assert!(batch.changes[1].deleted);
 }
 
@@ -261,7 +261,7 @@ async fn http_errors_say_what_couchdb_said_and_hide_the_password() {
 
 #[tokio::test]
 async fn unreachable_server_is_an_error_without_the_password() {
-    let source = CouchSource::new("http://admin:s3cret@127.0.0.1:1/medic", SELECTOR).unwrap();
+    let source = CouchSource::new("http://admin:s3cret@127.0.0.1:1/db", SELECTOR).unwrap();
     let message = source.changes("0").await.unwrap_err().to_string();
     assert!(message.starts_with("request failed"), "{message}");
     assert!(!message.contains("s3cret"), "{message}");

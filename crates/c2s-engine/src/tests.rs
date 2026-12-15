@@ -134,38 +134,38 @@ mod memory_sink_contract {
 const FIELDS: &str = r#"
     fields:
       - {name: id, expr: "doc->>'_id'", type: text}
-      - {name: patient_id, expr: "doc->'fields'->>'patient_id'", type: text}
-      - {name: place_of_death, expr: "doc->'fields'->'group_death'->>'place_of_death'", type: text}
-      - {name: date_of_death, expr: "doc->'fields'->'group_death'->>'date_of_death'", type: timestamp}
+      - {name: owner_id, expr: "doc->'data'->>'owner_id'", type: text}
+      - {name: label, expr: "doc->'data'->'meta'->>'label'", type: text}
+      - {name: created, expr: "doc->'data'->'meta'->>'created'", type: timestamp}
 "#;
 
-const DEATHS: &str = r#"
-  - {name: deaths, from: death_report, fields: [id, place_of_death, date_of_death], key: [id], sinks: [a]}"#;
+const ITEMS: &str = r#"
+  - {name: items, from: item, fields: [id, label, created], key: [id], sinks: [a]}"#;
 const BY_MONTH: &str = r#"
   - name: by_month
-    from: death_report
+    from: item
     sinks: [a, b]
     group_by:
-      - {name: month, expr: "strftime('%Y-%m', date_of_death)"}
+      - {name: month, expr: "strftime('%Y-%m', created)"}
     aggregates:
-      - {name: home, count: patient_id, where: "place_of_death = 'home'"}
-      - {name: facility, count: patient_id, where: "place_of_death = 'health_facility'"}"#;
+      - {name: count_alpha, count: owner_id, where: "label = 'alpha'"}
+      - {name: count_beta, count: owner_id, where: "label = 'beta'"}"#;
 const BY_PLACE: &str = r#"
   - name: by_place
-    from: death_report
+    from: item
     sinks: [a]
     group_by:
-      - {name: place, expr: place_of_death}
+      - {name: place, expr: label}
     aggregates:
-      - {name: total, sum: "CAST(strftime('%m', date_of_death) AS INTEGER)"}
-      - {name: deaths, count: id}"#;
+      - {name: total, sum: "CAST(strftime('%m', created) AS INTEGER)"}
+      - {name: items, count: id}"#;
 
 fn yaml(state: &str, views: &[&str]) -> String {
     format!(
         "state: {state:?}
 feeds:
-  - id: death_report
-    selector: '{{\"selector\": {{\"form\": \"death_report\"}}}}'
+  - id: item
+    selector: '{{\"selector\": {{\"type\": \"item\"}}}}'
 {FIELDS}
 sinks:
   - {{id: a, type: sqlite, path: a.db}}
@@ -182,7 +182,7 @@ fn config(state: &str, views: &[&str]) -> Config {
 #[derive(Clone)]
 enum Op {
     Put(&'static str, Option<&'static str>, Option<&'static str>),
-    PutPatient(
+    PutOwner(
         &'static str,
         Option<&'static str>,
         Option<&'static str>,
@@ -190,10 +190,10 @@ enum Op {
     ),
     Delete(&'static str),
 }
-use Op::{Delete, Put, PutPatient};
+use Op::{Delete, Put, PutOwner};
 
-const HOME: Option<&str> = Some("home");
-const HF: Option<&str> = Some("health_facility");
+const ALPHA: Option<&str> = Some("alpha");
+const BETA: Option<&str> = Some("beta");
 const JAN: Option<&str> = Some("2026-01-10");
 const FEB: Option<&str> = Some("2026-02-10");
 
@@ -239,19 +239,19 @@ impl Harness {
             .map(|op| {
                 self.revs += 1;
                 let rev = format!("{}-x", self.revs);
-                let (id, patient, place, date, deleted) = match op {
+                let (id, owner, place, date, deleted) = match op {
                     Put(id, place, date) => (*id, format!("p-{id}"), *place, *date, false),
-                    PutPatient(id, place, date, patient) => {
-                        (*id, patient.to_string(), *place, *date, false)
+                    PutOwner(id, place, date, owner) => {
+                        (*id, owner.to_string(), *place, *date, false)
                     }
                     Delete(id) => (*id, String::new(), None, None, true),
                 };
                 let doc = if deleted {
                     json!({"_id": id, "_rev": rev, "_deleted": true})
                 } else {
-                    json!({"_id": id, "_rev": rev, "fields": {
-                        "patient_id": patient,
-                        "group_death": {"place_of_death": place, "date_of_death": date}}})
+                    json!({"_id": id, "_rev": rev, "data": {
+                        "owner_id": owner,
+                        "meta": {"label": place, "created": date}}})
                 };
                 DocChange {
                     id: id.into(),
@@ -270,7 +270,7 @@ impl Harness {
             seq: format!("{}-s", self.batches),
             changes,
         };
-        self.engine.apply_batch("death_report", &batch).await
+        self.engine.apply_batch("item", &batch).await
     }
 
     async fn push(&mut self, ops: &[Op]) {
@@ -301,7 +301,7 @@ fn timestamp(s: Option<&str>) -> Value {
     s.map_or(Null, |s| Text(format!("{s} 00:00:00")))
 }
 
-fn expected_deaths(model: &Model, normalized: bool) -> Vec<Vec<Value>> {
+fn expected_items(model: &Model, normalized: bool) -> Vec<Vec<Value>> {
     let rows = model
         .iter()
         .map(|(id, (place, date))| {
@@ -323,14 +323,12 @@ fn expected_months(model: &Model) -> Vec<Vec<Value>> {
     let mut months: BTreeMap<Option<String>, (i64, i64)> = BTreeMap::new();
     for (place, date) in model.values() {
         let totals = months.entry(date.map(|d| d[..7].to_string())).or_default();
-        totals.0 += i64::from(*place == HOME);
-        totals.1 += i64::from(*place == HF);
+        totals.0 += i64::from(*place == ALPHA);
+        totals.1 += i64::from(*place == BETA);
     }
     let rows = months
         .into_iter()
-        .map(|(month, (home, facility))| {
-            vec![month.map_or(Null, Text), Integer(home), Integer(facility)]
-        })
+        .map(|(month, (alpha, beta))| vec![month.map_or(Null, Text), Integer(alpha), Integer(beta)])
         .collect();
     sorted(rows)
 }
@@ -344,7 +342,7 @@ fn expected_places(model: &Model) -> Vec<Vec<Value>> {
     }
     let rows = places
         .into_iter()
-        .map(|(place, (total, deaths))| vec![text(place), Real(total), Integer(deaths)])
+        .map(|(place, (total, items))| vec![text(place), Real(total), Integer(items)])
         .collect();
     sorted(rows)
 }
@@ -358,19 +356,19 @@ fn model(entries: &[(&'static str, Option<&'static str>, Option<&'static str>)])
 
 /// Checks the engine's own tables and both sinks against the model.
 async fn check(h: &Harness, model: &Model, context: &str) {
-    let all = [DEATHS, BY_MONTH, BY_PLACE];
+    let all = [ITEMS, BY_MONTH, BY_PLACE];
     let has = |name: &str| h.engine.config().views.iter().any(|v| v.name == name);
     let _ = all;
-    if has("deaths") {
+    if has("items") {
         assert_eq!(
-            sorted(h.engine.view_rows("deaths").await.unwrap()),
-            expected_deaths(model, false),
-            "{context}: engine deaths"
+            sorted(h.engine.view_rows("items").await.unwrap()),
+            expected_items(model, false),
+            "{context}: engine items"
         );
         assert_eq!(
-            h.a.rows("deaths"),
-            expected_deaths(model, true),
-            "{context}: sink deaths"
+            h.a.rows("items"),
+            expected_items(model, true),
+            "{context}: sink items"
         );
     }
     if has("by_month") {
@@ -419,50 +417,59 @@ fn clean(path: &str) {
 
 #[tokio::test]
 async fn copy_view_follows_documents() {
-    let mut h = Harness::new(&[DEATHS]).await;
-    h.run(&[Put("a", HOME, JAN), Put("b", HF, FEB)]).await;
-    check(&h, &model(&[("a", HOME, JAN), ("b", HF, FEB)]), "inserted").await;
+    let mut h = Harness::new(&[ITEMS]).await;
+    h.run(&[Put("a", ALPHA, JAN), Put("b", BETA, FEB)]).await;
+    check(
+        &h,
+        &model(&[("a", ALPHA, JAN), ("b", BETA, FEB)]),
+        "inserted",
+    )
+    .await;
 
-    h.run(&[Put("a", HF, FEB)]).await;
-    check(&h, &model(&[("a", HF, FEB), ("b", HF, FEB)]), "updated").await;
+    h.run(&[Put("a", BETA, FEB)]).await;
+    check(&h, &model(&[("a", BETA, FEB), ("b", BETA, FEB)]), "updated").await;
 
     h.run(&[Delete("a")]).await;
-    check(&h, &model(&[("b", HF, FEB)]), "deleted").await;
+    check(&h, &model(&[("b", BETA, FEB)]), "deleted").await;
 }
 
 #[tokio::test]
 async fn the_last_change_to_a_document_in_a_batch_wins() {
-    let mut h = Harness::new(&[DEATHS, BY_MONTH]).await;
-    h.run(&[Put("a", HOME, JAN), Put("a", HF, FEB)]).await;
-    check(&h, &model(&[("a", HF, FEB)]), "two changes").await;
-    h.run(&[Put("b", HOME, JAN), Delete("b")]).await;
-    check(&h, &model(&[("a", HF, FEB)]), "created and deleted").await;
+    let mut h = Harness::new(&[ITEMS, BY_MONTH]).await;
+    h.run(&[Put("a", ALPHA, JAN), Put("a", BETA, FEB)]).await;
+    check(&h, &model(&[("a", BETA, FEB)]), "two changes").await;
+    h.run(&[Put("b", ALPHA, JAN), Delete("b")]).await;
+    check(&h, &model(&[("a", BETA, FEB)]), "created and deleted").await;
 }
 
 #[tokio::test]
 async fn aggregates_follow_documents() {
     let mut h = Harness::new(&[BY_MONTH, BY_PLACE]).await;
-    h.run(&[Put("a", HOME, JAN), Put("b", HOME, JAN), Put("c", HF, FEB)])
-        .await;
+    h.run(&[
+        Put("a", ALPHA, JAN),
+        Put("b", ALPHA, JAN),
+        Put("c", BETA, FEB),
+    ])
+    .await;
     check(
         &h,
-        &model(&[("a", HOME, JAN), ("b", HOME, JAN), ("c", HF, FEB)]),
+        &model(&[("a", ALPHA, JAN), ("b", ALPHA, JAN), ("c", BETA, FEB)]),
         "counted",
     )
     .await;
 
     // A report moves to another group.
-    h.run(&[Put("a", HF, FEB)]).await;
+    h.run(&[Put("a", BETA, FEB)]).await;
     check(
         &h,
-        &model(&[("a", HF, FEB), ("b", HOME, JAN), ("c", HF, FEB)]),
+        &model(&[("a", BETA, FEB), ("b", ALPHA, JAN), ("c", BETA, FEB)]),
         "moved",
     )
     .await;
 
     // A group with no reports left disappears.
     h.run(&[Delete("b"), Delete("a")]).await;
-    check(&h, &model(&[("c", HF, FEB)]), "emptied").await;
+    check(&h, &model(&[("c", BETA, FEB)]), "emptied").await;
 }
 
 #[tokio::test]
@@ -482,12 +489,17 @@ async fn groups_may_be_null_and_stay_while_they_have_reports() {
 
 #[tokio::test]
 async fn the_same_changes_twice_change_nothing() {
-    let mut h = Harness::new(&[DEATHS, BY_MONTH, BY_PLACE]).await;
-    let ops = [Put("a", HOME, JAN), Put("b", HF, FEB)];
+    let mut h = Harness::new(&[ITEMS, BY_MONTH, BY_PLACE]).await;
+    let ops = [Put("a", ALPHA, JAN), Put("b", BETA, FEB)];
     h.run(&ops).await;
     let outbox = h.engine.outbox_len().await.unwrap();
     h.run(&ops).await;
-    check(&h, &model(&[("a", HOME, JAN), ("b", HF, FEB)]), "replayed").await;
+    check(
+        &h,
+        &model(&[("a", ALPHA, JAN), ("b", BETA, FEB)]),
+        "replayed",
+    )
+    .await;
     assert_eq!(
         h.engine.outbox_len().await.unwrap(),
         outbox,
@@ -497,48 +509,48 @@ async fn the_same_changes_twice_change_nothing() {
 
 #[tokio::test]
 async fn edits_that_do_not_touch_a_view_send_it_nothing() {
-    let mut h = Harness::new(&[DEATHS]).await;
-    h.run(&[Put("a", HOME, JAN)]).await;
+    let mut h = Harness::new(&[ITEMS]).await;
+    h.run(&[Put("a", ALPHA, JAN)]).await;
     assert_eq!(h.engine.outbox_len().await.unwrap(), 0);
     let batch = h.engine.batch().await.unwrap();
-    // Only the patient changes, and the view does not have it.
-    h.run(&[PutPatient("a", HOME, JAN, "someone-else")]).await;
+    // Only the owner changes, and the view does not have it.
+    h.run(&[PutOwner("a", ALPHA, JAN, "someone-else")]).await;
     assert_eq!(h.engine.batch().await.unwrap(), batch + 1);
     assert_eq!(h.engine.outbox_len().await.unwrap(), 0);
-    check(&h, &model(&[("a", HOME, JAN)]), "unchanged").await;
+    check(&h, &model(&[("a", ALPHA, JAN)]), "unchanged").await;
 }
 
 #[tokio::test]
 async fn a_failed_batch_changes_nothing() {
     let broken = r#"
   - name: broken
-    from: death_report
+    from: item
     sinks: [a]
     group_by:
-      - {name: place, expr: place_of_death}
+      - {name: place, expr: label}
     aggregates:
       - {name: total, sum: no_such_column}"#;
-    let mut h = Harness::new(&[DEATHS, broken]).await;
-    let error = h.try_push(&[Put("a", HOME, JAN)]).await.unwrap_err();
+    let mut h = Harness::new(&[ITEMS, broken]).await;
+    let error = h.try_push(&[Put("a", ALPHA, JAN)]).await.unwrap_err();
     assert!(error.to_string().contains("no_such_column"), "{error}");
     assert_eq!(h.engine.batch().await.unwrap(), 0);
-    assert_eq!(h.engine.seq("death_report").await.unwrap(), None);
-    assert!(h.engine.view_rows("deaths").await.unwrap().is_empty());
+    assert_eq!(h.engine.seq("item").await.unwrap(), None);
+    assert!(h.engine.view_rows("items").await.unwrap().is_empty());
     assert_eq!(h.engine.outbox_len().await.unwrap(), 0);
 }
 
 #[tokio::test]
 async fn a_sink_that_is_down_catches_up_and_the_outbox_empties() {
-    let mut h = Harness::new(&[DEATHS, BY_MONTH]).await;
-    h.run(&[Put("a", HOME, JAN)]).await;
+    let mut h = Harness::new(&[ITEMS, BY_MONTH]).await;
+    h.run(&[Put("a", ALPHA, JAN)]).await;
     h.a.set_down(true);
-    h.push(&[Put("b", HF, FEB)]).await;
-    h.push(&[Put("a", HF, FEB), Delete("b")]).await;
-    h.push(&[Put("c", HOME, JAN)]).await;
+    h.push(&[Put("b", BETA, FEB)]).await;
+    h.push(&[Put("a", BETA, FEB), Delete("b")]).await;
+    h.push(&[Put("c", ALPHA, JAN)]).await;
     assert!(h.engine.deliver("a", &*h.a).await.is_err());
     // Sink b was not affected.
     h.engine.deliver("b", &*h.b).await.unwrap();
-    let expected = model(&[("a", HF, FEB), ("c", HOME, JAN)]);
+    let expected = model(&[("a", BETA, FEB), ("c", ALPHA, JAN)]);
     assert_eq!(h.b.rows("by_month"), expected_months(&expected));
     assert!(h.engine.outbox_len().await.unwrap() > 0);
 
@@ -557,16 +569,16 @@ async fn a_new_sink_starts_from_a_snapshot() {
     let state = temp_state("new-sink");
     let one_sink = r#"
   - name: by_month
-    from: death_report
+    from: item
     sinks: [a]
     group_by:
-      - {name: month, expr: "strftime('%Y-%m', date_of_death)"}
+      - {name: month, expr: "strftime('%Y-%m', created)"}
     aggregates:
-      - {name: home, count: patient_id, where: "place_of_death = 'home'"}
-      - {name: facility, count: patient_id, where: "place_of_death = 'health_facility'"}"#;
+      - {name: count_alpha, count: owner_id, where: "label = 'alpha'"}
+      - {name: count_beta, count: owner_id, where: "label = 'beta'"}"#;
     let mut h = Harness::with(Engine::open(config(&state, &[one_sink])).await.unwrap()).await;
-    h.run(&[Put("a", HOME, JAN), Put("b", HF, FEB)]).await;
-    h.run(&[Put("a", HF, FEB), Put("c", HOME, JAN)]).await;
+    h.run(&[Put("a", ALPHA, JAN), Put("b", BETA, FEB)]).await;
+    h.run(&[Put("a", BETA, FEB), Put("c", ALPHA, JAN)]).await;
     assert_eq!(
         h.engine.outbox_len().await.unwrap(),
         0,
@@ -581,16 +593,16 @@ async fn a_new_sink_starts_from_a_snapshot() {
         ..Harness::with(engine).await
     };
     h2.deliver().await;
-    let expected = model(&[("a", HF, FEB), ("b", HF, FEB), ("c", HOME, JAN)]);
+    let expected = model(&[("a", BETA, FEB), ("b", BETA, FEB), ("c", ALPHA, JAN)]);
     check(&h2, &expected, "snapshot").await;
-    h2.run(&[Put("d", HOME, FEB)]).await;
+    h2.run(&[Put("d", ALPHA, FEB)]).await;
     check(
         &h2,
         &model(&[
-            ("a", HF, FEB),
-            ("b", HF, FEB),
-            ("c", HOME, JAN),
-            ("d", HOME, FEB),
+            ("a", BETA, FEB),
+            ("b", BETA, FEB),
+            ("c", ALPHA, JAN),
+            ("d", ALPHA, FEB),
         ]),
         "then changes",
     )
@@ -600,9 +612,9 @@ async fn a_new_sink_starts_from_a_snapshot() {
 
 #[tokio::test]
 async fn a_sink_that_lost_its_data_gets_a_snapshot() {
-    let mut h = Harness::new(&[DEATHS, BY_MONTH]).await;
-    h.run(&[Put("a", HOME, JAN), Put("b", HF, FEB)]).await;
-    h.run(&[Put("c", HOME, FEB)]).await;
+    let mut h = Harness::new(&[ITEMS, BY_MONTH]).await;
+    h.run(&[Put("a", ALPHA, JAN), Put("b", BETA, FEB)]).await;
+    h.run(&[Put("c", ALPHA, FEB)]).await;
     assert_eq!(h.engine.outbox_len().await.unwrap(), 0);
 
     h.a = Arc::new(MemorySink::default());
@@ -610,7 +622,7 @@ async fn a_sink_that_lost_its_data_gets_a_snapshot() {
     h.deliver().await;
     check(
         &h,
-        &model(&[("a", HOME, JAN), ("b", HF, FEB), ("c", HOME, FEB)]),
+        &model(&[("a", ALPHA, JAN), ("b", BETA, FEB), ("c", ALPHA, FEB)]),
         "restored",
     )
     .await;
@@ -620,22 +632,22 @@ async fn a_sink_that_lost_its_data_gets_a_snapshot() {
 async fn work_resumes_after_a_restart() {
     let state = temp_state("restart");
     let mut h = Harness::with(
-        Engine::open(config(&state, &[DEATHS, BY_MONTH]))
+        Engine::open(config(&state, &[ITEMS, BY_MONTH]))
             .await
             .unwrap(),
     )
     .await;
-    h.run(&[Put("a", HOME, JAN)]).await;
+    h.run(&[Put("a", ALPHA, JAN)]).await;
     // Applied, but not yet delivered, when the process stops.
-    h.push(&[Put("b", HF, FEB), Put("a", HF, JAN)]).await;
+    h.push(&[Put("b", BETA, FEB), Put("a", BETA, JAN)]).await;
     let (a, b) = (h.a.clone(), h.b.clone());
-    let (seq, batches) = (h.engine.seq("death_report").await.unwrap(), h.batches);
+    let (seq, batches) = (h.engine.seq("item").await.unwrap(), h.batches);
     drop(h);
 
-    let engine = Engine::open(config(&state, &[DEATHS, BY_MONTH]))
+    let engine = Engine::open(config(&state, &[ITEMS, BY_MONTH]))
         .await
         .unwrap();
-    assert_eq!(engine.seq("death_report").await.unwrap(), seq);
+    assert_eq!(engine.seq("item").await.unwrap(), seq);
     assert_eq!(engine.batch().await.unwrap(), batches);
     let mut h = Harness {
         a,
@@ -645,14 +657,14 @@ async fn work_resumes_after_a_restart() {
     h.deliver().await;
     check(
         &h,
-        &model(&[("a", HF, JAN), ("b", HF, FEB)]),
+        &model(&[("a", BETA, JAN), ("b", BETA, FEB)]),
         "after restart",
     )
     .await;
-    h.run(&[Put("c", HOME, FEB)]).await;
+    h.run(&[Put("c", ALPHA, FEB)]).await;
     check(
         &h,
-        &model(&[("a", HF, JAN), ("b", HF, FEB), ("c", HOME, FEB)]),
+        &model(&[("a", BETA, JAN), ("b", BETA, FEB), ("c", ALPHA, FEB)]),
         "and on",
     )
     .await;
@@ -662,13 +674,13 @@ async fn work_resumes_after_a_restart() {
 #[tokio::test]
 async fn a_view_added_later_is_filled_from_the_stored_rows() {
     let state = temp_state("late-view");
-    let mut h = Harness::with(Engine::open(config(&state, &[DEATHS])).await.unwrap()).await;
-    h.run(&[Put("a", HOME, JAN), Put("b", HF, FEB)]).await;
-    h.run(&[Put("c", HOME, FEB), Delete("b")]).await;
+    let mut h = Harness::with(Engine::open(config(&state, &[ITEMS])).await.unwrap()).await;
+    h.run(&[Put("a", ALPHA, JAN), Put("b", BETA, FEB)]).await;
+    h.run(&[Put("c", ALPHA, FEB), Delete("b")]).await;
     let a = h.a.clone();
     drop(h);
 
-    let engine = Engine::open(config(&state, &[DEATHS, BY_MONTH, BY_PLACE]))
+    let engine = Engine::open(config(&state, &[ITEMS, BY_MONTH, BY_PLACE]))
         .await
         .unwrap();
     let mut h = Harness {
@@ -677,11 +689,16 @@ async fn a_view_added_later_is_filled_from_the_stored_rows() {
     };
     h.engine.prepare_sink("a", &*h.a).await.unwrap();
     h.deliver().await;
-    check(&h, &model(&[("a", HOME, JAN), ("c", HOME, FEB)]), "filled").await;
-    h.run(&[Put("d", HF, JAN)]).await;
     check(
         &h,
-        &model(&[("a", HOME, JAN), ("c", HOME, FEB), ("d", HF, JAN)]),
+        &model(&[("a", ALPHA, JAN), ("c", ALPHA, FEB)]),
+        "filled",
+    )
+    .await;
+    h.run(&[Put("d", BETA, JAN)]).await;
+    check(
+        &h,
+        &model(&[("a", ALPHA, JAN), ("c", ALPHA, FEB), ("d", BETA, JAN)]),
         "kept up",
     )
     .await;
@@ -692,10 +709,10 @@ async fn a_view_added_later_is_filled_from_the_stored_rows() {
 async fn a_changed_definition_is_refused() {
     let state = temp_state("changed");
     let mut h = Harness::with(Engine::open(config(&state, &[BY_MONTH])).await.unwrap()).await;
-    h.run(&[Put("a", HOME, JAN)]).await;
+    h.run(&[Put("a", ALPHA, JAN)]).await;
     drop(h);
 
-    let edited = BY_MONTH.replace("place_of_death = 'home'", "place_of_death = 'clinic'");
+    let edited = BY_MONTH.replace("label = 'alpha'", "label = 'gamma'");
     let error = Engine::open(config(&state, &[&edited]))
         .await
         .err()
@@ -713,13 +730,13 @@ async fn a_changed_definition_is_refused() {
         .await
         .err()
         .expect("refused");
-    assert!(error.to_string().contains("feed death_report"), "{error}");
+    assert!(error.to_string().contains("source item"), "{error}");
     clean(&state);
 }
 
 #[tokio::test]
 async fn background_delivery_keeps_sinks_current_and_retries() {
-    let mut h = Harness::new(&[DEATHS, BY_MONTH]).await;
+    let mut h = Harness::new(&[ITEMS, BY_MONTH]).await;
     let tasks = [
         h.engine.spawn_delivery("a".into(), h.a.clone()),
         h.engine.spawn_delivery("b".into(), h.b.clone()),
@@ -740,21 +757,21 @@ async fn background_delivery_keeps_sinks_current_and_retries() {
         panic!("{view} never reached {expected:?}");
     };
 
-    h.push(&[Put("a", HOME, JAN)]).await;
+    h.push(&[Put("a", ALPHA, JAN)]).await;
     wait_for(
         h.b.clone(),
         "by_month",
-        expected_months(&model(&[("a", HOME, JAN)])),
+        expected_months(&model(&[("a", ALPHA, JAN)])),
     )
     .await;
 
     h.a.set_down(true);
-    h.push(&[Put("b", HF, FEB)]).await;
-    h.push(&[Put("c", HOME, FEB)]).await;
+    h.push(&[Put("b", BETA, FEB)]).await;
+    h.push(&[Put("c", ALPHA, FEB)]).await;
     tokio::time::sleep(Duration::from_millis(60)).await;
     h.a.set_down(false);
-    let expected = model(&[("a", HOME, JAN), ("b", HF, FEB), ("c", HOME, FEB)]);
-    wait_for(h.a.clone(), "deaths", expected_deaths(&expected, true)).await;
+    let expected = model(&[("a", ALPHA, JAN), ("b", BETA, FEB), ("c", ALPHA, FEB)]);
+    wait_for(h.a.clone(), "items", expected_items(&expected, true)).await;
     wait_for(h.b.clone(), "by_month", expected_months(&expected)).await;
     for task in tasks {
         task.abort();
@@ -763,14 +780,14 @@ async fn background_delivery_keeps_sinks_current_and_retries() {
 
 #[tokio::test]
 async fn views_without_sinks_keep_no_outbox() {
-    let nobody = DEATHS.replace("sinks: [a]", "sinks: []");
+    let nobody = ITEMS.replace("sinks: [a]", "sinks: []");
     let mut h = Harness::new(&[&nobody]).await;
-    h.run(&[Put("a", HOME, JAN)]).await;
-    h.run(&[Put("a", HF, FEB)]).await;
+    h.run(&[Put("a", ALPHA, JAN)]).await;
+    h.run(&[Put("a", BETA, FEB)]).await;
     assert_eq!(h.engine.outbox_len().await.unwrap(), 0);
     assert_eq!(
-        sorted(h.engine.view_rows("deaths").await.unwrap()),
-        expected_deaths(&model(&[("a", HF, FEB)]), false)
+        sorted(h.engine.view_rows("items").await.unwrap()),
+        expected_items(&model(&[("a", BETA, FEB)]), false)
     );
 }
 
@@ -786,7 +803,7 @@ async fn views_match_a_reference_model() {
         };
         // Small caps force deliveries to join few batches, large ones many.
         let mut h = Harness::new_with_rows(
-            &[DEATHS, BY_MONTH, BY_PLACE],
+            &[ITEMS, BY_MONTH, BY_PLACE],
             [1, 3, 10, 10_000][seed as usize % 4],
         )
         .await;
@@ -805,7 +822,7 @@ async fn views_match_a_reference_model() {
                     } else {
                         ops.push(Put(
                             id,
-                            [HOME, HF, None][random(3)],
+                            [ALPHA, BETA, None][random(3)],
                             [JAN, FEB, None][random(3)],
                         ));
                     }
@@ -817,7 +834,7 @@ async fn views_match_a_reference_model() {
                     Delete(id) => {
                         model.remove(id);
                     }
-                    Put(id, place, date) | PutPatient(id, place, date, _) => {
+                    Put(id, place, date) | PutOwner(id, place, date, _) => {
                         model.insert(id, (*place, *date));
                     }
                 }
@@ -853,12 +870,12 @@ async fn rows_reach_a_sqlite_file_with_their_types() {
     let out = std::path::Path::new(&state).with_file_name("out.sqlite");
     let sink = c2s_sink_sqlite::SqliteSink::open(&out).await.unwrap();
     let mut h = Harness::with(
-        Engine::open(config(&state, &[DEATHS, BY_PLACE]))
+        Engine::open(config(&state, &[ITEMS, BY_PLACE]))
             .await
             .unwrap(),
     )
     .await;
-    h.run(&[Put("a", HOME, JAN), Put("b", HOME, FEB)]).await;
+    h.run(&[Put("a", ALPHA, JAN), Put("b", ALPHA, FEB)]).await;
     h.run(&[Delete("a")]).await;
     h.engine.prepare_sink("a", &sink).await.unwrap();
     h.engine.deliver("a", &sink).await.unwrap();
@@ -871,13 +888,13 @@ async fn rows_reach_a_sqlite_file_with_their_types() {
         .unwrap();
     let mut rows = conn
         .query(
-            "SELECT place, total, deaths, typeof(total), typeof(deaths) FROM by_place",
+            "SELECT place, total, items, typeof(total), typeof(items) FROM by_place",
             (),
         )
         .await
         .unwrap();
     let row = rows.next().await.unwrap().unwrap();
-    assert_eq!(row.get::<String>(0).unwrap(), "home");
+    assert_eq!(row.get::<String>(0).unwrap(), "alpha");
     assert_eq!(row.get::<f64>(1).unwrap(), 2.0);
     assert_eq!(row.get::<i64>(2).unwrap(), 1);
     assert_eq!(
@@ -885,7 +902,7 @@ async fn rows_reach_a_sqlite_file_with_their_types() {
         ("real".into(), "integer".into())
     );
     let mut rows = conn
-        .query("SELECT id, date_of_death FROM deaths", ())
+        .query("SELECT id, created FROM items", ())
         .await
         .unwrap();
     let row = rows.next().await.unwrap().unwrap();
@@ -899,10 +916,10 @@ async fn rows_reach_a_sqlite_file_with_their_types() {
 
 #[test]
 fn config_defaults() {
-    let config = config(":memory:", &[DEATHS, BY_MONTH, BY_PLACE]);
+    let config = config(":memory:", &[ITEMS, BY_MONTH, BY_PLACE]);
     assert_eq!(config.views.len(), 3);
     let by_place = &config.views[2];
-    let feed = config.feed("death_report").unwrap();
+    let feed = config.source("item").unwrap();
     let types: Vec<ColumnType> = by_place.schema(feed).columns.iter().map(|c| c.ty).collect();
     assert_eq!(
         types,
@@ -910,13 +927,13 @@ fn config_defaults() {
     );
 
     // A view without `sinks` goes to every sink.
-    let everywhere = DEATHS.replace(", sinks: [a]", "");
+    let everywhere = ITEMS.replace(", sinks: [a]", "");
     assert_eq!(
         self::config(":memory:", &[&everywhere]).views[0].sinks,
         ["a", "b"]
     );
     assert_eq!(
-        Config::parse(&yaml(":memory:", &[DEATHS]).replace("state: \":memory:\"\n", ""))
+        Config::parse(&yaml(":memory:", &[ITEMS]).replace("state: \":memory:\"\n", ""))
             .unwrap()
             .state,
         "c2s-state.sqlite"
@@ -926,69 +943,60 @@ fn config_defaults() {
 #[test]
 fn config_rejects_mistakes() {
     let bad = |views: &[&str]| Config::parse(&yaml(":memory:", views));
-    assert!(bad(&[DEATHS]).is_ok());
+    assert!(bad(&[ITEMS]).is_ok());
     for (what, view) in [
-        (
-            "unknown feed",
-            DEATHS.replace("from: death_report", "from: nope"),
-        ),
-        (
-            "unknown sink",
-            DEATHS.replace("sinks: [a]", "sinks: [nope]"),
-        ),
-        (
-            "unknown field",
-            DEATHS.replace("[id, place_of_death", "[id, nope"),
-        ),
-        ("no key", DEATHS.replace("key: [id], ", "")),
+        ("unknown feed", ITEMS.replace("from: item", "from: nope")),
+        ("unknown sink", ITEMS.replace("sinks: [a]", "sinks: [nope]")),
+        ("unknown field", ITEMS.replace("[id, label", "[id, nope")),
+        ("no key", ITEMS.replace("key: [id], ", "")),
         (
             "key outside columns",
-            DEATHS.replace("key: [id]", "key: [patient_id]"),
+            ITEMS.replace("key: [id]", "key: [owner_id]"),
         ),
         (
             "unknown function",
             BY_MONTH.replace(
-                "count: patient_id, where: \"place_of_death = 'home'\"",
-                "max: patient_id",
+                "count: owner_id, where: \"label = 'alpha'\"",
+                "max: owner_id",
             ),
         ),
         (
             "both functions",
             BY_MONTH.replace(
-                "{name: home, count: patient_id,",
-                "{name: home, count: id, sum: id,",
+                "{name: count_alpha, count: owner_id,",
+                "{name: count_alpha, count: id, sum: id,",
             ),
         ),
         (
             "bad type",
             BY_PLACE.replace(
-                "{name: place, expr: place_of_death}",
-                "{name: place, expr: place_of_death, type: varchar}",
+                "{name: place, expr: label}",
+                "{name: place, expr: label, type: varchar}",
             ),
         ),
         (
             "text total",
             BY_PLACE.replace(
-                "{name: deaths, count: id}",
-                "{name: deaths, count: id, type: text}",
+                "{name: items, count: id}",
+                "{name: items, count: id, type: text}",
             ),
         ),
         (
             "reserved name",
-            DEATHS.replace("name: deaths", "name: _deaths"),
+            ITEMS.replace("name: items", "name: _items"),
         ),
         (
             "odd characters",
-            DEATHS.replace("name: deaths", "name: \"a b\""),
+            ITEMS.replace("name: items", "name: \"a b\""),
         ),
         (
             "unknown setting",
-            DEATHS.replace("key: [id]", "key: [id], colour: red"),
+            ITEMS.replace("key: [id]", "key: [id], colour: red"),
         ),
     ] {
         assert!(bad(&[&view]).is_err(), "{what}");
     }
-    assert!(bad(&[DEATHS, DEATHS]).is_err(), "duplicate view");
+    assert!(bad(&[ITEMS, ITEMS]).is_err(), "duplicate view");
     assert!(Config::parse(
         &yaml(":memory:", &[]).replace("type: sqlite, path: a.db", "type: sqlite")
     )
@@ -1022,30 +1030,51 @@ fn the_example_config_is_valid() {
     .unwrap();
     let config = Config::parse(&text).unwrap();
     assert_eq!(config.sinks.len(), 2);
-    assert_eq!(config.views.len(), 2);
+    assert_eq!(config.views.len(), 3);
+    assert_eq!(config.sources.len(), 2);
+
+    // The commented-out second feed works once it is switched on.
+    let on = text
+        .replace("  # - id: secondary", "  - id: secondary")
+        .replace(
+            "  #   url_env: SECONDARY_CONN_STR",
+            "    url_env: SECONDARY_CONN_STR",
+        )
+        .replace("  #   like: primary", "    like: primary")
+        .replace(
+            "    key: [id]\n    fields: [id, owner",
+            "    key: [feed, id]\n    fields: [id, owner",
+        )
+        .replace(
+            "    from: entry\n    key: [id]",
+            "    from: entry\n    key: [feed, id]",
+        );
+    let config = Config::parse(&on).unwrap();
+    assert_eq!(config.feeds.len(), 2);
+    assert!(config.sources.iter().all(|s| s.shared()));
 }
 
 #[test]
 fn selectors_also_match_deletions() {
-    let config = config(":memory:", &[DEATHS]);
+    let config = config(":memory:", &[ITEMS]);
     let body: serde_json::Value = serde_json::from_str(&config.feeds[0].selector).unwrap();
     assert_eq!(
         body,
-        json!({"selector": {"$or": [{"form": "death_report"}, {"_deleted": true}]}})
+        json!({"selector": {"$or": [{"type": "item"}, {"_deleted": true}]}})
     );
 
     // Other keys of the request body are kept.
-    let with_fields = yaml(":memory:", &[DEATHS]).replace(
-        "'{\"selector\": {\"form\": \"death_report\"}}'",
-        "'{\"selector\": {\"form\": \"x\"}, \"fields\": [\"_id\"]}'",
+    let with_fields = yaml(":memory:", &[ITEMS]).replace(
+        "'{\"selector\": {\"type\": \"item\"}}'",
+        "'{\"selector\": {\"type\": \"x\"}, \"fields\": [\"_id\"]}'",
     );
     let body: serde_json::Value =
         serde_json::from_str(&Config::parse(&with_fields).unwrap().feeds[0].selector).unwrap();
     assert_eq!(body["fields"], json!(["_id"]));
 
     for bad in ["not json", "[]", "{}", "{\"selector\": 1}"] {
-        let text = yaml(":memory:", &[DEATHS]).replace(
-            "'{\"selector\": {\"form\": \"death_report\"}}'",
+        let text = yaml(":memory:", &[ITEMS]).replace(
+            "'{\"selector\": {\"type\": \"item\"}}'",
             &format!("'{bad}'"),
         );
         assert!(Config::parse(&text).is_err(), "{bad}");
@@ -1054,60 +1083,408 @@ fn selectors_also_match_deletions() {
 
 #[tokio::test]
 async fn a_sink_that_fell_behind_gets_one_call_with_the_result() {
-    let mut h = Harness::new(&[DEATHS, BY_MONTH]).await;
+    let mut h = Harness::new(&[ITEMS, BY_MONTH]).await;
     // Ten batches that move one report around and finish with it gone, and
     // another that stays.
-    h.push(&[Put("keep", HOME, JAN)]).await;
+    h.push(&[Put("keep", ALPHA, JAN)]).await;
     for i in 0..8 {
-        h.push(&[Put("gone", [HOME, HF][i % 2], [JAN, FEB][i % 2])])
+        h.push(&[Put("gone", [ALPHA, BETA][i % 2], [JAN, FEB][i % 2])])
             .await;
     }
     h.push(&[Delete("gone")]).await;
     h.deliver().await;
-    check(&h, &model(&[("keep", HOME, JAN)]), "caught up").await;
+    check(&h, &model(&[("keep", ALPHA, JAN)]), "caught up").await;
 
-    assert_eq!(h.a.calls("deaths").0, 1, "one call for ten batches");
+    assert_eq!(h.a.calls("items").0, 1, "one call for ten batches");
     assert_eq!(h.a.calls("by_month").0, 1);
     // The report that came and went costs the sink nothing.
-    assert_eq!(h.a.calls("deaths").1, 1);
+    assert_eq!(h.a.calls("items").1, 1);
     assert_eq!(h.engine.outbox_len().await.unwrap(), 0);
-    assert_eq!(h.a.views.lock().unwrap()["deaths"].position, 10);
+    assert_eq!(h.a.views.lock().unwrap()["items"].position, 10);
 }
 
 #[tokio::test]
 async fn the_call_size_is_capped_in_whole_batches() {
-    let mut h = Harness::new_with_rows(&[DEATHS], 3).await;
+    let mut h = Harness::new_with_rows(&[ITEMS], 3).await;
     for id in ["a", "b", "c", "d", "e", "f", "g"] {
-        h.push(&[Put(id, HOME, JAN)]).await;
+        h.push(&[Put(id, ALPHA, JAN)]).await;
     }
     h.deliver().await;
     // One row per batch, so three batches per call: 3 + 3 + 1.
-    assert_eq!(h.a.calls("deaths"), (3, 7));
-    assert_eq!(h.a.views.lock().unwrap()["deaths"].position, 7);
-    assert_eq!(h.a.rows("deaths").len(), 7);
+    assert_eq!(h.a.calls("items"), (3, 7));
+    assert_eq!(h.a.views.lock().unwrap()["items"].position, 7);
+    assert_eq!(h.a.rows("items").len(), 7);
 
     // A batch bigger than the cap is still sent whole.
-    let mut h = Harness::new_with_rows(&[DEATHS], 1).await;
+    let mut h = Harness::new_with_rows(&[ITEMS], 1).await;
     h.push(&[
-        Put("a", HOME, JAN),
-        Put("b", HOME, JAN),
-        Put("c", HOME, JAN),
+        Put("a", ALPHA, JAN),
+        Put("b", ALPHA, JAN),
+        Put("c", ALPHA, JAN),
     ])
     .await;
     h.deliver().await;
-    assert_eq!(h.a.calls("deaths"), (1, 3));
+    assert_eq!(h.a.calls("items"), (1, 3));
 }
 
 #[tokio::test]
 async fn changes_that_cancel_out_still_move_the_sink_forward() {
-    let mut h = Harness::new(&[DEATHS]).await;
-    h.push(&[Put("a", HOME, JAN)]).await;
+    let mut h = Harness::new(&[ITEMS]).await;
+    h.push(&[Put("a", ALPHA, JAN)]).await;
     h.push(&[Delete("a")]).await;
     h.deliver().await;
-    assert_eq!(h.a.views.lock().unwrap()["deaths"].position, 2);
-    assert!(h.a.rows("deaths").is_empty());
+    assert_eq!(h.a.views.lock().unwrap()["items"].position, 2);
+    assert!(h.a.rows("items").is_empty());
     assert_eq!(h.engine.outbox_len().await.unwrap(), 0);
     // And the next change is not mistaken for a gap that needs a snapshot.
-    h.run(&[Put("b", HF, FEB)]).await;
-    check(&h, &model(&[("b", HF, FEB)]), "after").await;
+    h.run(&[Put("b", BETA, FEB)]).await;
+    check(&h, &model(&[("b", BETA, FEB)]), "after").await;
+}
+
+// ---- one feed, several types of documents ----
+
+fn types_config(state: &str, extra_source: &str) -> Config {
+    Config::parse(&format!(
+        r#"
+state: {state:?}
+feeds:
+  - id: all
+    selector: '{{"selector": {{"_id": {{"$gt": null}}}}}}'
+    sources:
+      - id: items
+        where: "doc->>'type' = 'item'"
+        fields:
+          - {{name: id, expr: "doc->>'_id'", type: text}}
+          - {{name: place, expr: "doc->'data'->>'place'", type: text}}
+      - id: entries
+        where: "doc->>'type' = 'entry'"
+        fields:
+          - {{name: id, expr: "doc->>'_id'", type: text}}
+          - {{name: place, expr: "doc->'data'->>'place'", type: text}}
+{extra_source}
+sinks:
+  - {{id: a, type: sqlite, path: a.db}}
+  - {{id: b, type: sqlite, path: b.db}}
+views:
+  - {{name: item_rows, from: items, key: [id], sinks: [a]}}
+  - name: entries_by_label
+    from: entries
+    sinks: [a, b]
+    group_by:
+      - {{name: place, expr: place}}
+    aggregates:
+      - {{name: entries, count: id}}
+"#
+    ))
+    .unwrap()
+}
+
+fn typed_doc(id: &str, doc_type: &str, place: &str) -> DocChange {
+    DocChange {
+        id: id.into(),
+        rev: "1-x".into(),
+        deleted: false,
+        doc: json!({"_id": id, "_rev": "1-x", "type": doc_type,
+                    "data": {"place": place}}),
+    }
+}
+
+fn tombstone(id: &str) -> DocChange {
+    DocChange {
+        id: id.into(),
+        rev: "2-x".into(),
+        deleted: true,
+        doc: json!({"_id": id, "_rev": "2-x", "_deleted": true}),
+    }
+}
+
+async fn feed_batch(h: &Harness, n: u32, changes: Vec<DocChange>) {
+    let batch = Batch {
+        seq: format!("{n}-s"),
+        changes,
+    };
+    h.engine.apply_batch("all", &batch).await.unwrap();
+}
+
+fn row(values: &[&str]) -> Vec<Value> {
+    values.iter().map(|v| text(Some(v))).collect()
+}
+
+#[tokio::test]
+async fn documents_go_to_the_source_their_type_matches() {
+    let h = Harness::with(Engine::open(types_config(":memory:", "")).await.unwrap()).await;
+    feed_batch(
+        &h,
+        1,
+        vec![
+            typed_doc("d1", "item", "alpha"),
+            typed_doc("v1", "entry", "alpha"),
+            typed_doc("v2", "entry", "gamma"),
+            typed_doc("x1", "something_else", "alpha"),
+        ],
+    )
+    .await;
+    h.deliver().await;
+    assert_eq!(h.a.rows("item_rows"), vec![row(&["d1", "alpha"])]);
+    assert_eq!(
+        h.a.rows("entries_by_label"),
+        vec![
+            vec![text(Some("alpha")), Integer(1)],
+            vec![text(Some("gamma")), Integer(1)]
+        ]
+    );
+
+    // A document whose type changes leaves one source and joins the other.
+    feed_batch(&h, 2, vec![typed_doc("d1", "entry", "alpha")]).await;
+    h.deliver().await;
+    assert!(h.a.rows("item_rows").is_empty());
+    assert_eq!(
+        h.a.rows("entries_by_label"),
+        vec![
+            vec![text(Some("alpha")), Integer(2)],
+            vec![text(Some("gamma")), Integer(1)]
+        ]
+    );
+
+    // A deletion needs only the id. One for a document nobody stored changes nothing.
+    feed_batch(&h, 3, vec![tombstone("v1"), tombstone("never-seen")]).await;
+    h.deliver().await;
+    assert_eq!(
+        h.a.rows("entries_by_label"),
+        vec![
+            vec![text(Some("alpha")), Integer(1)],
+            vec![text(Some("gamma")), Integer(1)]
+        ]
+    );
+    assert_eq!(h.b.rows("entries_by_label"), h.a.rows("entries_by_label"));
+    assert_eq!(h.engine.seq("all").await.unwrap().as_deref(), Some("3-s"));
+}
+
+#[tokio::test]
+async fn a_batch_nobody_wants_changes_nothing() {
+    let h = Harness::with(Engine::open(types_config(":memory:", "")).await.unwrap()).await;
+    feed_batch(&h, 1, vec![typed_doc("x1", "something_else", "alpha")]).await;
+    h.deliver().await;
+    assert!(h.engine.view_rows("item_rows").await.unwrap().is_empty());
+    assert_eq!(h.engine.outbox_len().await.unwrap(), 0);
+}
+
+#[tokio::test]
+async fn a_source_added_to_a_feed_already_read_is_refused() {
+    let state = temp_state("late-source");
+    let h = Harness::with(Engine::open(types_config(&state, "")).await.unwrap()).await;
+    feed_batch(&h, 1, vec![typed_doc("d1", "item", "alpha")]).await;
+    drop(h);
+
+    let extra = r#"      - id: extras
+        where: "doc->>'type' = 'extra'"
+        fields:
+          - {name: id, expr: "doc->>'_id'", type: text}"#;
+    let error = Engine::open(types_config(&state, extra))
+        .await
+        .err()
+        .expect("refused");
+    assert!(matches!(error, EngineError::Changed(_)), "{error}");
+    assert!(error.to_string().contains("extras"), "{error}");
+    // The same config as before still opens.
+    Engine::open(types_config(&state, "")).await.unwrap();
+    clean(&state);
+}
+
+#[test]
+fn feeds_need_fields_or_sources_and_source_names_are_unique() {
+    let base = |feeds: &str| format!("feeds:\n{feeds}\nviews: []\n");
+    let selector = r#"    selector: '{"selector": {}}'"#;
+    let field = r#"{name: id, expr: "doc->>'_id'", type: text}"#;
+    let ok = format!("  - id: f\n{selector}\n    fields: [{field}]");
+    assert!(Config::parse(&base(&ok)).is_ok());
+    let neither = format!("  - id: f\n{selector}");
+    assert!(Config::parse(&base(&neither)).is_err());
+    let both = format!("{ok}\n    sources: [{{id: s, fields: [{field}]}}]");
+    assert!(Config::parse(&base(&both)).is_err());
+    let empty = format!("  - id: f\n{selector}\n    sources: []");
+    assert!(Config::parse(&base(&empty)).is_err());
+    let twice = format!(
+        "  - id: f\n{selector}\n    sources: [{{id: s, fields: [{field}]}}, {{id: s, fields: [{field}]}}]"
+    );
+    assert!(Config::parse(&base(&twice)).is_err());
+    let across = format!(
+        "  - id: f\n{selector}\n    sources: [{{id: s, fields: [{field}]}}]\n  - id: g\n{selector}\n    sources: [{{id: s, fields: [{field}]}}]"
+    );
+    assert!(Config::parse(&base(&across)).is_err());
+}
+
+// ---- several feeds with the same shape ----
+
+fn shared_config(state: &str, with_second: bool, view_key: &str) -> Config {
+    let second = if with_second {
+        "  - {id: secondary, like: primary, url_env: SECONDARY_URL}"
+    } else {
+        ""
+    };
+    // Only a shared source has a `feed` field to group by.
+    let by_feed = if with_second {
+        r#"  - name: by_feed_and_place
+    from: primary
+    sinks: [b]
+    group_by:
+      - {name: feed, expr: feed}
+      - {name: place, expr: place}
+    aggregates:
+      - {name: total, count: id}"#
+    } else {
+        ""
+    };
+    Config::parse(&format!(
+        r#"
+state: {state:?}
+feeds:
+  - id: primary
+    url_env: PRIMARY_URL
+    selector: '{{"selector": {{"type": "item"}}}}'
+    fields:
+      - {{name: id, expr: "doc->>'_id'", type: text}}
+      - {{name: place, expr: "doc->'data'->>'place'", type: text}}
+{second}
+sinks:
+  - {{id: a, type: sqlite, path: a.db}}
+  - {{id: b, type: sqlite, path: b.db}}
+views:
+  - {{name: rows, from: primary, key: {view_key}, sinks: [a]}}
+  - name: by_place
+    from: primary
+    sinks: [a]
+    group_by:
+      - {{name: place, expr: place}}
+    aggregates:
+      - {{name: total, count: id}}
+{by_feed}
+"#
+    ))
+    .unwrap_or_else(|e| panic!("{e}"))
+}
+
+async fn batch_for(h: &Harness, feed: &str, n: u32, changes: Vec<DocChange>) {
+    let batch = Batch {
+        seq: format!("{n}-{feed}"),
+        changes,
+    };
+    h.engine.apply_batch(feed, &batch).await.unwrap();
+}
+
+#[tokio::test]
+async fn feeds_with_one_shape_fill_the_same_tables() {
+    // The by_feed_and_place view groups by `feed`, which only a shared source has.
+    let config = shared_config(":memory:", true, "[feed, id]");
+    assert_eq!(config.sources.len(), 1);
+    assert_eq!(config.sources[0].feeds, ["primary", "secondary"]);
+    assert_eq!(config.feeds[1].selector, config.feeds[0].selector);
+    assert_eq!(config.feeds[1].url_env.as_deref(), Some("SECONDARY_URL"));
+
+    let h = Harness::with(Engine::open(config).await.unwrap()).await;
+    // The same document id exists in both databases.
+    batch_for(
+        &h,
+        "primary",
+        1,
+        vec![
+            typed_doc("p1", "item", "alpha"),
+            typed_doc("p2", "item", "gamma"),
+        ],
+    )
+    .await;
+    batch_for(&h, "secondary", 1, vec![typed_doc("p1", "item", "gamma")]).await;
+    h.deliver().await;
+
+    let rows = h.a.rows("rows");
+    assert_eq!(rows.len(), 3, "{rows:?}");
+    assert!(rows.contains(&row(&["primary", "p1", "alpha"])));
+    assert!(rows.contains(&row(&["secondary", "p1", "gamma"])));
+    // Counts merge across feeds, unless the view groups by `feed`.
+    assert_eq!(
+        h.a.rows("by_place"),
+        vec![
+            vec![text(Some("alpha")), Integer(1)],
+            vec![text(Some("gamma")), Integer(2)]
+        ]
+    );
+    assert_eq!(h.b.rows("by_feed_and_place").len(), 3);
+
+    // An edit in one feed leaves the other feed's row with the same id alone.
+    batch_for(&h, "secondary", 2, vec![typed_doc("p1", "item", "alpha")]).await;
+    // A deletion in one feed removes only its own row.
+    batch_for(&h, "primary", 2, vec![tombstone("p2")]).await;
+    h.deliver().await;
+    let mut rows = h.a.rows("rows");
+    rows.sort_by_key(|r| format!("{r:?}"));
+    assert_eq!(
+        rows,
+        vec![
+            row(&["primary", "p1", "alpha"]),
+            row(&["secondary", "p1", "alpha"])
+        ]
+    );
+    assert_eq!(
+        h.a.rows("by_place"),
+        vec![vec![text(Some("alpha")), Integer(2)]]
+    );
+
+    // Each feed has its own position.
+    assert_eq!(
+        h.engine.seq("primary").await.unwrap().as_deref(),
+        Some("2-primary")
+    );
+    assert_eq!(
+        h.engine.seq("secondary").await.unwrap().as_deref(),
+        Some("2-secondary")
+    );
+}
+
+#[tokio::test]
+async fn a_second_feed_cannot_be_added_to_state_built_for_one() {
+    let state = temp_state("second-feed");
+    let h = Harness::with(
+        Engine::open(shared_config(&state, false, "[id]"))
+            .await
+            .unwrap(),
+    )
+    .await;
+    batch_for(&h, "primary", 1, vec![typed_doc("p1", "item", "alpha")]).await;
+    drop(h);
+    // Its table has no `feed` column, and its rows no feed to tell them apart.
+    let error = Engine::open(shared_config(&state, true, "[feed, id]"))
+        .await
+        .err()
+        .expect("refused");
+    assert!(matches!(error, EngineError::Changed(_)), "{error}");
+    Engine::open(shared_config(&state, false, "[id]"))
+        .await
+        .unwrap();
+    clean(&state);
+}
+
+#[test]
+fn shared_feeds_are_checked() {
+    let parse = |extra: &str, key: &str| {
+        let text = yaml(":memory:", &[ITEMS])
+            .replace("\nsinks:", &format!("\n{extra}\nsinks:"))
+            .replace("key: [id]", &format!("key: {key}"));
+        Config::parse(&text)
+    };
+    let like = |target: &str| format!("  - {{id: second, like: {target}}}");
+    // The copy view must have `feed` in its key once the source is shared.
+    assert!(parse(&like("item"), "[id]").is_err());
+    let parsed = parse(&like("item"), "[feed, id]");
+    assert!(parsed.is_ok(), "{:?}", parsed.err());
+    // Without the second feed `feed` is not a field.
+    assert!(parse("", "[feed, id]").is_err());
+    assert!(parse(&like("nowhere"), "[feed, id]").is_err());
+    assert!(parse(&like("second"), "[feed, id]").is_err());
+    // A feed that is `like` another does not define anything itself.
+    let with_selector = "  - {id: second, like: item, selector: '{}'}";
+    assert!(parse(with_selector, "[feed, id]").is_err());
+    // A field called `feed` clashes with the one every shared source gets.
+    let text = yaml(":memory:", &[]).replace("\nsinks:", "\n  - {id: second, like: item}\nsinks:");
+    let text = text.replace("name: id,", "name: feed,");
+    assert!(Config::parse(&text).is_err());
 }

@@ -10,7 +10,7 @@ CouchDB _changes ─▶ source ─▶ engine ─▶ outbox ─▶ sinks (SQLite,
 ## Run
 
 ```
-CONN_STR=https://user:pass@couch.example/medic PG_URL=postgres://... c2s [stream.yml]
+CONN_STR=https://user:pass@couch.example/db PG_URL=postgres://... c2s [stream.yml]
 ```
 
 Credentials are sent as basic auth and never logged. Keep passwords out of `stream.yml`; a Postgres sink reads its URL from the variable named by `url_env`.
@@ -38,30 +38,64 @@ Copy `stream.example.yml` to `stream.yml` (ignored by git) and edit it. Unknown 
 | `url_env` | `postgres` only. Name of the environment variable holding the connection URL. |
 | `schema` | `postgres` only. Default `public`. |
 
-**`feeds[]`**
+**`feeds[]`** — one stream of changes from one CouchDB database
 
 | Key | Meaning |
 |---|---|
-| `id` | Feed name. |
+| `id` | Feed name. Its position in the stream is stored under this name. |
 | `selector` | JSON body of the `_changes` request, `{"selector": {...}}`. c2s adds `{"_deleted": true}` as an alternative, because a deleted document keeps no fields for a selector to match. |
+| `url_env` | Name of the environment variable holding the CouchDB address. Default `CONN_STR`. |
+| `sources[]` | The types of documents the feed carries. |
+| `fields[]` | Shorthand for a single source named like the feed, with no `where`. Give `fields` or `sources`, not both. |
+| `like` | Name of another feed. See *Several feeds with the same shape*. |
+
+**`feeds[].sources[]`** — one type of document, kept as one row each
+
+| Key | Meaning |
+|---|---|
+| `id` | Source name. Unique across all feeds. Views read from it. |
+| `where` | Optional SQLite condition over `doc`, such as `doc->>'type' = 'item'`. Documents that do not match are not kept. A document whose type changes moves from one source to another. |
 | `fields[]` | Columns stored for each document. |
 
-**`feeds[].fields[]`**
+One feed with many sources makes one request stream to CouchDB, however many types it carries. Use one selector broad enough for all of them, such as `{"selector": {"_id": {"$gt": null}}}`, and one source per type. Every source tests every document in a batch, so the cost grows with the number of sources; 60 sources over 220,000 documents took about 33 seconds in a test, against about 13 seconds for two sources over a similar number.
+
+**`sources[].fields[]`**
 
 | Key | Meaning |
 |---|---|
 | `name` | Column name. |
-| `expr` | SQLite expression over `doc`, the document JSON. For example `doc->'fields'->>'patient_id'`. |
+| `expr` | SQLite expression over `doc`, the document JSON. For example `doc->'data'->>'owner_id'`. |
 | `type` | `text`, `integer`, `real`, `boolean` or `timestamp`. |
 
 Timestamps are read as `YYYY-MM-DD`, with an optional time (`HH:MM[:SS[.fff]]`, after a space or `T`) and an optional trailing `Z`. Other zone offsets are refused. Sinks store them as `YYYY-MM-DD HH:MM:SS[.fff]`.
+
+### Several feeds with the same shape
+
+When the same types of documents live in several databases, such as one per deployment, declare the first feed in full and the others with `like`:
+
+```yaml
+feeds:
+  - id: primary
+    url_env: PRIMARY_CONN_STR
+    selector: '{"selector": {"_id": {"$gt": null}}}'
+    sources: [...]
+  - id: secondary
+    url_env: SECONDARY_CONN_STR
+    like: primary # same selector and sources, its own address and position
+```
+
+A feed that is `like` another has nothing but `id`, `like` and `url_env`. The two fill the same sources, so one set of views covers both. Because the same `_id` can exist in both databases, every row of such a source has a text column `feed` with the feed's id, and rows are keyed by feed and id:
+
+- Copy views need `feed` in their `key`. It is added to their columns when `fields` leaves it out.
+- Aggregates add up across feeds. To count per feed, group by it: `{name: feed, expr: feed}`.
+- `feed` is reserved as a field name in a source that several feeds fill.
 
 **`views[]`** (all views)
 
 | Key | Meaning |
 |---|---|
 | `name` | View and table name. |
-| `from` | Feed id. |
+| `from` | Source id. |
 | `sinks` | Sink ids that receive the view. Default all. An empty list keeps the view only in the state file. |
 
 A view is a copy or an aggregate.
@@ -71,13 +105,13 @@ A view is a copy or an aggregate.
 | Key | Meaning |
 |---|---|
 | `key` | Required. Columns that identify a row, such as `[id]`. |
-| `fields` | Columns to include, from the feed's fields. Default all. |
+| `fields` | Columns to include, from the source's fields. Default all. |
 
 *Aggregate: one row per group*
 
 | Key | Meaning |
 |---|---|
-| `group_by[]` | Required. `name`, `expr` (SQLite expression over the feed's field names), and optional `type` (default `text`). |
+| `group_by[]` | Required. `name`, `expr` (SQLite expression over the source's field names), and optional `type` (default `text`). |
 | `aggregates[]` | Required. See below. |
 
 **`aggregates[]`**
@@ -92,7 +126,9 @@ A view is a copy or an aggregate.
 
 Give each aggregate exactly one of `count` or `sum`. Groups with no documents left are removed.
 
-Editing a feed or view after its state was built is refused at startup, because the stored rows would no longer match. Add a new view instead; it is filled from the stored rows. Changing a view's `sinks` is allowed.
+Editing a source or view after its state was built is refused at startup, because the stored rows would no longer match. Add a new view instead; it is filled from the stored rows. Changing a view's `sinks` is allowed.
+
+Documents are not kept, so these are also refused once a feed has been read, as the new rows would miss everything read before: adding a source to a feed, and adding a second feed to a source (its table needs the `feed` column). Put the new source in a new feed, or start over by deleting the state file and the sinks' tables.
 
 ## Crates
 
@@ -110,3 +146,4 @@ Postgres tests run only when `PG_TEST_URL` is set, for example `postgres://postg
 
 - Postgres connections are not encrypted and do not reconnect.
 - A value a sink rejects stalls that view for that sink until the data is fixed.
+- Because selectors also match deletions, every deleted document in the database reaches c2s, whatever its type. Those for documents c2s never stored change nothing.

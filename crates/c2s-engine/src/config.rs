@@ -11,14 +11,33 @@ pub struct Config {
     /// Where the engine keeps its own state.
     pub state: String,
     pub feeds: Vec<Feed>,
+    pub sources: Vec<Source>,
     pub sinks: Vec<SinkConfig>,
     pub views: Vec<View>,
 }
 
+/// One stream of changes from CouchDB. It may carry several types of
+/// documents, each kept in its own source.
 #[derive(Clone, Debug)]
 pub struct Feed {
     pub id: String,
+    /// The environment variable holding the CouchDB URL. Default `CONN_STR`.
+    pub url_env: Option<String>,
     pub selector: String,
+    /// The ids of its sources.
+    pub sources: Vec<String>,
+}
+
+/// The documents of a feed that match `filter`, kept as one row each with
+/// the given fields. Views read from a source.
+#[derive(Clone, Debug)]
+pub struct Source {
+    pub id: String,
+    /// The feeds that fill it. When there are several, every row also has a
+    /// `feed` column, since ids can repeat from one database to the next.
+    pub feeds: Vec<String>,
+    /// An SQLite condition over `doc`. Without it every document matches.
+    pub filter: Option<String>,
     pub fields: Vec<Field>,
 }
 
@@ -50,7 +69,8 @@ pub enum SinkKind {
 #[derive(Clone, Debug)]
 pub struct View {
     pub name: String,
-    pub feed: String,
+    /// The source the view reads from.
+    pub source: String,
     /// The sinks that receive the view.
     pub sinks: Vec<String>,
     pub kind: ViewKind,
@@ -90,7 +110,11 @@ pub enum Function {
     Sum(String),
 }
 
-impl Feed {
+impl Source {
+    pub fn shared(&self) -> bool {
+        self.feeds.len() > 1
+    }
+
     pub fn field(&self, name: &str) -> Option<&Field> {
         self.fields.iter().find(|f| f.name == name)
     }
@@ -102,20 +126,29 @@ impl Feed {
             .iter()
             .map(|f| json!([f.name, f.expr, format!("{:?}", f.ty)]))
             .collect();
-        json!({ "fields": fields }).to_string()
+        // What a source has not used yet is left out, so that the text of an
+        // older one stays what it was.
+        let mut definition = json!({ "fields": fields });
+        if let Some(filter) = &self.filter {
+            definition["where"] = json!(filter);
+        }
+        if self.shared() {
+            definition["feeds"] = json!(self.feeds);
+        }
+        definition.to_string()
     }
 }
 
 impl View {
     /// The columns the view has, in order, with its key.
-    pub fn schema(&self, feed: &Feed) -> ViewSchema {
+    pub fn schema(&self, source: &Source) -> ViewSchema {
         let (columns, key) = match &self.kind {
             ViewKind::Copy { columns, key } => (
                 columns
                     .iter()
                     .map(|name| Column {
                         name: name.clone(),
-                        ty: feed.field(name).map_or(ColumnType::Text, |f| f.ty),
+                        ty: source.field(name).map_or(ColumnType::Text, |f| f.ty),
                     })
                     .collect(),
                 key.clone(),
@@ -146,7 +179,7 @@ impl View {
     }
 
     /// Changes whenever the view's rows would have to change.
-    pub fn definition(&self, feed: &Feed) -> String {
+    pub fn definition(&self, source: &Source) -> String {
         let kind = match &self.kind {
             ViewKind::Copy { columns, key } => json!({ "columns": columns, "key": key }),
             ViewKind::Aggregate {
@@ -169,7 +202,7 @@ impl View {
                     .collect::<Vec<_>>(),
             }),
         };
-        json!({ "feed": feed.definition(), "kind": kind }).to_string()
+        json!({ "feed": source.definition(), "kind": kind }).to_string()
     }
 }
 
@@ -192,7 +225,21 @@ fn default_state() -> String {
 #[serde(deny_unknown_fields)]
 struct RawFeed {
     id: String,
-    selector: String,
+    url_env: Option<String>,
+    /// Takes the selector and sources of another feed.
+    like: Option<String>,
+    selector: Option<String>,
+    /// A feed with only `fields` has one source, named like the feed.
+    fields: Option<Vec<RawField>>,
+    sources: Option<Vec<RawSource>>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawSource {
+    id: String,
+    #[serde(rename = "where")]
+    filter: Option<String>,
     fields: Vec<RawField>,
 }
 
@@ -254,35 +301,8 @@ impl Config {
         identifiers("sink", raw.sinks.iter().map(|s| &s.id))?;
         identifiers("view", raw.views.iter().map(|v| &v.name))?;
 
-        let feeds = raw
-            .feeds
-            .into_iter()
-            .map(|f| {
-                identifiers(
-                    &format!("field of {}", f.id),
-                    f.fields.iter().map(|x| &x.name),
-                )?;
-                let fields = f
-                    .fields
-                    .into_iter()
-                    .map(|x| {
-                        let ty = column_type(&x.r#type)?;
-                        Ok(Field {
-                            name: x.name,
-                            expr: x.expr,
-                            ty,
-                        })
-                    })
-                    .collect::<Result<_, String>>()?;
-                let selector =
-                    with_deletions(&f.selector).map_err(|e| format!("feed {}: {e}", f.id))?;
-                Ok(Feed {
-                    id: f.id,
-                    selector,
-                    fields,
-                })
-            })
-            .collect::<Result<Vec<_>, String>>()?;
+        let (feeds, sources) = feeds_and_sources(raw.feeds)?;
+        identifiers("source", sources.iter().map(|s| &s.id))?;
         let sinks = raw
             .sinks
             .into_iter()
@@ -294,12 +314,13 @@ impl Config {
             .into_iter()
             .map(|v| {
                 let name = v.name.clone();
-                view(v, &feeds, &sink_ids).map_err(|e| format!("view {name}: {e}"))
+                view(v, &sources, &sink_ids).map_err(|e| format!("view {name}: {e}"))
             })
             .collect::<Result<_, _>>()?;
         Ok(Config {
             state: raw.state,
             feeds,
+            sources,
             sinks,
             views,
         })
@@ -308,6 +329,127 @@ impl Config {
     pub fn feed(&self, id: &str) -> Option<&Feed> {
         self.feeds.iter().find(|f| f.id == id)
     }
+
+    pub fn source(&self, id: &str) -> Option<&Source> {
+        self.sources.iter().find(|s| s.id == id)
+    }
+
+    /// The sources a feed fills.
+    pub fn sources_of<'a>(&'a self, feed: &'a str) -> impl Iterator<Item = &'a Source> {
+        self.sources
+            .iter()
+            .filter(move |s| s.feeds.iter().any(|f| f == feed))
+    }
+}
+
+fn fields_of(owner: &str, raw: Vec<RawField>) -> Result<Vec<Field>, String> {
+    identifiers(&format!("field of {owner}"), raw.iter().map(|x| &x.name))?;
+    raw.into_iter()
+        .map(|x| {
+            let ty = column_type(&x.r#type)?;
+            Ok(Field {
+                name: x.name,
+                expr: x.expr,
+                ty,
+            })
+        })
+        .collect()
+}
+
+fn feeds_and_sources(raw: Vec<RawFeed>) -> Result<(Vec<Feed>, Vec<Source>), String> {
+    let (likes, own): (Vec<_>, Vec<_>) = raw.into_iter().partition(|f| f.like.is_some());
+    let mut feeds = Vec::new();
+    let mut sources: Vec<Source> = Vec::new();
+
+    for f in own {
+        let selector = f
+            .selector
+            .ok_or_else(|| format!("feed {}: `selector` is required", f.id))?;
+        let selector = with_deletions(&selector).map_err(|e| format!("feed {}: {e}", f.id))?;
+        let mut ids = Vec::new();
+        match (f.fields, f.sources) {
+            (Some(fields), None) => {
+                ids.push(f.id.clone());
+                sources.push(Source {
+                    id: f.id.clone(),
+                    feeds: vec![f.id.clone()],
+                    filter: None,
+                    fields: fields_of(&f.id, fields)?,
+                });
+            }
+            (None, Some(list)) if !list.is_empty() => {
+                for s in list {
+                    ids.push(s.id.clone());
+                    sources.push(Source {
+                        fields: fields_of(&s.id, s.fields)?,
+                        id: s.id,
+                        feeds: vec![f.id.clone()],
+                        filter: s.filter,
+                    });
+                }
+            }
+            _ => {
+                return Err(format!(
+                    "feed {}: give either `fields` or a non-empty `sources`",
+                    f.id
+                ))
+            }
+        }
+        feeds.push(Feed {
+            id: f.id,
+            url_env: f.url_env,
+            selector,
+            sources: ids,
+        });
+    }
+
+    for f in likes {
+        let target = f.like.expect("partitioned on it");
+        if f.selector.is_some() || f.fields.is_some() || f.sources.is_some() {
+            return Err(format!(
+                "feed {}: a feed that is `like` another has no `selector`, `fields` or `sources` of its own",
+                f.id
+            ));
+        }
+        let (selector, ids) = feeds
+            .iter()
+            .find(|x| x.id == target)
+            .map(|x| (x.selector.clone(), x.sources.clone()))
+            .ok_or_else(|| {
+                format!(
+                    "feed {}: `like` names {target}, which is not a feed with its own definition",
+                    f.id
+                )
+            })?;
+        for source in sources.iter_mut().filter(|s| ids.contains(&s.id)) {
+            source.feeds.push(f.id.clone());
+        }
+        feeds.push(Feed {
+            id: f.id,
+            url_env: f.url_env,
+            selector,
+            sources: ids,
+        });
+    }
+
+    // Rows of a shared source say which feed they came from.
+    for source in sources.iter_mut().filter(|s| s.shared()) {
+        if source.field("feed").is_some() {
+            return Err(format!(
+                "source {}: the field name `feed` is reserved, as several feeds fill it",
+                source.id
+            ));
+        }
+        source.fields.insert(
+            0,
+            Field {
+                name: "feed".into(),
+                expr: "''".into(),
+                ty: ColumnType::Text,
+            },
+        );
+    }
+    Ok((feeds, sources))
 }
 
 /// A deleted document keeps only its id, revision and `_deleted` flag, so a
@@ -361,11 +503,11 @@ fn sink(raw: RawSink) -> Result<SinkConfig, String> {
     Ok(SinkConfig { id: raw.id, kind })
 }
 
-fn view(raw: RawView, feeds: &[Feed], sinks: &[&str]) -> Result<View, String> {
-    let feed = feeds
+fn view(raw: RawView, sources: &[Source], sinks: &[&str]) -> Result<View, String> {
+    let feed = sources
         .iter()
-        .find(|f| f.id == raw.from)
-        .ok_or("`from` is not a known feed")?;
+        .find(|s| s.id == raw.from)
+        .ok_or("`from` is not a known source")?;
     let targets = match raw.sinks {
         Some(ids) => {
             if let Some(unknown) = ids.iter().find(|id| !sinks.contains(&id.as_str())) {
@@ -379,14 +521,24 @@ fn view(raw: RawView, feeds: &[Feed], sinks: &[&str]) -> Result<View, String> {
     let kind = match (raw.group_by, raw.aggregates) {
         (None, None) => {
             let known: Vec<String> = feed.fields.iter().map(|f| f.name.clone()).collect();
-            let columns = raw.fields.unwrap_or_else(|| known.clone());
+            let mut columns = raw.fields.unwrap_or_else(|| known.clone());
             if let Some(unknown) = columns.iter().find(|c| !known.contains(c)) {
                 return Err(format!("unknown field {unknown}"));
+            }
+            // Rows of a shared source are told apart by their feed.
+            if feed.shared() && !columns.iter().any(|c| c == "feed") {
+                columns.insert(0, "feed".into());
             }
             identifiers("column", columns.iter())?;
             let key = raw.key.unwrap_or_default();
             if key.is_empty() || key.iter().any(|k| !columns.contains(k)) {
                 return Err("`key` must name one or more of the view's columns".into());
+            }
+            if feed.shared() && !key.iter().any(|k| k == "feed") {
+                return Err(format!(
+                    "`key` must include `feed`, as ids can repeat between the feeds that fill {}",
+                    feed.id
+                ));
             }
             ViewKind::Copy { columns, key }
         }
@@ -442,7 +594,7 @@ fn view(raw: RawView, feeds: &[Feed], sinks: &[&str]) -> Result<View, String> {
     };
     Ok(View {
         name: raw.name,
-        feed: raw.from,
+        source: raw.from,
         sinks: targets,
         kind,
     })

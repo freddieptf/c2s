@@ -14,7 +14,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use c2s_core::{quote_ident, Batch, Change, ColumnType, Sink, SinkError, Value, ViewSchema};
-use config::{Aggregate, Config, Feed, Function, View, ViewKind};
+use config::{Aggregate, Config, Function, Source, View, ViewKind};
 use libsql::{params, Builder, Connection};
 use tokio::sync::{watch, Mutex};
 use tokio::task::JoinHandle;
@@ -168,20 +168,32 @@ impl Engine {
             .await?
             .map_or(0, |b| b.parse().unwrap_or(0));
 
-        for feed in &self.config.feeds {
-            let key = format!("def:feed:{}", feed.id);
-            let definition = feed.definition();
+        for source in &self.config.sources {
+            let key = format!("def:feed:{}", source.id);
+            let definition = source.definition();
             match self.meta(&key).await? {
                 Some(stored) if stored != definition => {
                     return Err(EngineError::Changed(format!(
-                        "feed {} was changed since its state was built. Restore the old config, \\
+                        "source {} was changed since its state was built. Restore the old config, \
                          or delete {} and each sink's tables to start over",
-                        feed.id, self.config.state
+                        source.id, self.config.state
                     )))
                 }
                 Some(_) => {}
                 None => {
-                    let fields: Vec<String> = feed
+                    // Documents are not kept, so a source added to a feed that has
+                    // already been read would miss everything read before.
+                    for feed in &source.feeds {
+                        if self.meta(&format!("seq:{feed}")).await?.is_some() {
+                            return Err(EngineError::Changed(format!(
+                                "source {} is new, but feed {feed} was already read, so it would \
+                                 miss the documents read before. Put it in a new feed, or delete \
+                                 {} and each sink's tables to start over",
+                                source.id, self.config.state
+                            )));
+                        }
+                    }
+                    let fields: Vec<String> = source
                         .fields
                         .iter()
                         .map(|f| format!("{} {}", quote_ident(&f.name), sqlite_type(f.ty)))
@@ -189,9 +201,10 @@ impl Engine {
                     self.conn
                         .execute(
                             &format!(
-                                "CREATE TABLE IF NOT EXISTS {} (_id TEXT PRIMARY KEY, {})",
-                                feed_table(&feed.id),
-                                fields.join(", ")
+                                "CREATE TABLE IF NOT EXISTS {} (_id TEXT NOT NULL, {}, PRIMARY KEY {})",
+                                feed_table(&source.id),
+                                fields.join(", "),
+                                if source.shared() { "(feed, _id)" } else { "(_id)" }
                             ),
                             (),
                         )
@@ -202,13 +215,16 @@ impl Engine {
         }
 
         for view in &self.config.views {
-            let feed = self.config.feed(&view.feed).expect("checked when parsing");
+            let source = self
+                .config
+                .source(&view.source)
+                .expect("checked when parsing");
             let key = format!("def:view:{}", view.name);
-            let definition = view.definition(feed);
+            let definition = view.definition(source);
             match self.meta(&key).await? {
                 Some(stored) if stored != definition => {
                     return Err(EngineError::Changed(format!(
-                        "view {} was changed since its table was built. Restore the old config, \\
+                        "view {} was changed since its table was built. Restore the old config, \
                          or rename the view to add it as a new one",
                         view.name
                     )))
@@ -218,18 +234,18 @@ impl Engine {
                     // A view added later is filled from the rows already stored,
                     // and its sinks start from a snapshot.
                     let tx = self.conn.transaction().await?;
-                    create_view_table(&tx, view, feed).await?;
+                    create_view_table(&tx, view, source).await?;
                     if current > 0 {
                         tx.execute(
                             &format!(
                                 "CREATE TEMP TABLE _changes AS SELECT 1 AS _weight, _id, {} FROM {}",
-                                names(&feed.fields.iter().map(|f| f.name.as_str()).collect::<Vec<_>>()),
-                                feed_table(&feed.id)
+                                names(&source.fields.iter().map(|f| f.name.as_str()).collect::<Vec<_>>()),
+                                feed_table(&source.id)
                             ),
                             (),
                         )
                         .await?;
-                        apply_view(&tx, view, feed, None).await?;
+                        apply_view(&tx, view, source, None).await?;
                         tx.execute("DROP TABLE _changes", ()).await?;
                     }
                     tx.execute(
@@ -267,10 +283,9 @@ impl Engine {
     /// Applies one batch of changes from a feed to the stored rows and every
     /// view, in a single transaction. Returns the number of the batch.
     pub async fn apply_batch(&self, feed_id: &str, batch: &Batch) -> Result<u64, EngineError> {
-        let feed = self
-            .config
-            .feed(feed_id)
-            .ok_or_else(|| EngineError::Data(format!("unknown feed {feed_id}")))?;
+        if self.config.feed(feed_id).is_none() {
+            return Err(EngineError::Data(format!("unknown feed {feed_id}")));
+        }
         let guard = self.lock.lock().await;
         let current: u64 = self
             .meta("batch")
@@ -284,8 +299,6 @@ impl Engine {
 
         // Dropping the transaction on any error below rolls everything back.
         let tx = self.conn.transaction().await?;
-        let fields: Vec<&str> = feed.fields.iter().map(|f| f.name.as_str()).collect();
-        let columns = names(&fields);
 
         tx.execute(
             "CREATE TEMP TABLE _docs (_id TEXT PRIMARY KEY, _deleted INTEGER NOT NULL, doc TEXT NOT NULL)",
@@ -307,45 +320,82 @@ impl Engine {
             insert.reset();
         }
 
-        // The new rows have the same column types as the stored ones, so that
-        // an unchanged value compares equal to what was stored.
-        let typed: Vec<String> = feed
-            .fields
-            .iter()
-            .map(|f| format!("{} {}", quote_ident(&f.name), sqlite_type(f.ty)))
-            .collect();
-        let exprs: Vec<String> = feed
-            .fields
-            .iter()
-            .map(|f| format!("({})", f.expr))
-            .collect();
-        let table = feed_table(feed_id);
-        for statement in [
-            format!("CREATE TEMP TABLE _new (_id TEXT, {})", typed.join(", ")),
-            format!(
-                "INSERT INTO _new (_id, {columns}) SELECT _id, {} FROM _docs WHERE _deleted = 0",
-                exprs.join(", ")
-            ),
-            format!(
-                "CREATE TEMP TABLE _changes AS
-                 SELECT -1 AS _weight, _id, {columns} FROM {table} WHERE _id IN (SELECT _id FROM _docs)
-                 UNION ALL
-                 SELECT 1, _id, {columns} FROM _new"
-            ),
-            format!("DELETE FROM {table} WHERE _id IN (SELECT _id FROM _docs)"),
-            format!("INSERT INTO {table} (_id, {columns}) SELECT _id, {columns} FROM _new"),
-        ] {
-            tx.execute(&statement, ()).await.map_err(|e| {
-                EngineError::Data(format!("feed {feed_id}: {e} (in: {statement})"))
-            })?;
-        }
+        for source in self.config.sources_of(feed_id) {
+            let fields: Vec<&str> = source.fields.iter().map(|f| f.name.as_str()).collect();
+            let columns = names(&fields);
+            // The new rows have the same column types as the stored ones, so
+            // that an unchanged value compares equal to what was stored.
+            let typed: Vec<String> = source
+                .fields
+                .iter()
+                .map(|f| format!("{} {}", quote_ident(&f.name), sqlite_type(f.ty)))
+                .collect();
+            let shared = source.shared();
+            let exprs: Vec<String> = source
+                .fields
+                .iter()
+                .map(|f| match f.name == "feed" && shared {
+                    true => format!("'{feed_id}'"),
+                    false => format!("({})", f.expr),
+                })
+                .collect();
+            // Rows of other feeds in the same source are not touched.
+            let mine = if shared {
+                format!(" AND feed = '{feed_id}'")
+            } else {
+                String::new()
+            };
+            let matching = source
+                .filter
+                .as_ref()
+                .map_or(String::new(), |f| format!(" AND ({f})"));
+            let table = feed_table(&source.id);
+            let fail = |statement: &str, e: libsql::Error| {
+                EngineError::Data(format!("source {}: {e} (in: {statement})", source.id))
+            };
+            for statement in [
+                format!("CREATE TEMP TABLE _new (_id TEXT, {})", typed.join(", ")),
+                format!(
+                    "INSERT INTO _new (_id, {columns}) SELECT _id, {} FROM _docs WHERE _deleted = 0{matching}",
+                    exprs.join(", ")
+                ),
+                format!(
+                    "CREATE TEMP TABLE _changes AS
+                     SELECT -1 AS _weight, _id, {columns} FROM {table} WHERE _id IN (SELECT _id FROM _docs){mine}
+                     UNION ALL
+                     SELECT 1, _id, {columns} FROM _new"
+                ),
+            ] {
+                tx.execute(&statement, ())
+                    .await
+                    .map_err(|e| fail(&statement, e))?;
+            }
 
-        for view in self.config.views.iter().filter(|v| v.feed == feed_id) {
-            apply_view(&tx, view, feed, Some(number)).await?;
+            // Most batches have nothing for most sources.
+            let mut count = tx.query("SELECT COUNT(*) FROM _changes", ()).await?;
+            let changed = count
+                .next()
+                .await?
+                .map_or(0, |r| r.get::<i64>(0).unwrap_or(0));
+            drop(count);
+            if changed > 0 {
+                for statement in [
+                    format!("DELETE FROM {table} WHERE _id IN (SELECT _id FROM _docs){mine}"),
+                    format!("INSERT INTO {table} (_id, {columns}) SELECT _id, {columns} FROM _new"),
+                ] {
+                    tx.execute(&statement, ())
+                        .await
+                        .map_err(|e| fail(&statement, e))?;
+                }
+                for view in self.config.views.iter().filter(|v| v.source == source.id) {
+                    apply_view(&tx, view, source, Some(number)).await?;
+                }
+            }
+            for temp in ["_new", "_changes"] {
+                tx.execute(&format!("DROP TABLE {temp}"), ()).await?;
+            }
         }
-        for temp in ["_docs", "_new", "_changes"] {
-            tx.execute(&format!("DROP TABLE {temp}"), ()).await?;
-        }
+        tx.execute("DROP TABLE _docs", ()).await?;
         for (key, value) in [
             (format!("seq:{feed_id}"), batch.seq.clone()),
             ("batch".to_string(), number.to_string()),
@@ -367,7 +417,11 @@ impl Engine {
     pub async fn view_rows(&self, view: &str) -> Result<Vec<Vec<Value>>, EngineError> {
         let _guard = self.lock.lock().await;
         let view = self.view(view)?;
-        let schema = view.schema(self.config.feed(&view.feed).expect("checked when parsing"));
+        let schema = view.schema(
+            self.config
+                .source(&view.source)
+                .expect("checked when parsing"),
+        );
         self.rows_of(view, &schema).await
     }
 
@@ -411,8 +465,8 @@ impl Engine {
             .iter()
             .filter(|v| v.sinks.iter().any(|s| s == sink))
             .map(|v| {
-                let feed = self.config.feed(&v.feed).expect("checked when parsing");
-                (v, v.schema(feed))
+                let source = self.config.source(&v.source).expect("checked when parsing");
+                (v, v.schema(source))
             })
             .collect()
     }
@@ -649,8 +703,12 @@ fn decode_row(text: &str) -> Result<Vec<Value>, EngineError> {
         .collect()
 }
 
-async fn create_view_table(conn: &Connection, view: &View, feed: &Feed) -> Result<(), EngineError> {
-    let schema = view.schema(feed);
+async fn create_view_table(
+    conn: &Connection,
+    view: &View,
+    source: &Source,
+) -> Result<(), EngineError> {
+    let schema = view.schema(source);
     let mut columns: Vec<String> = schema
         .columns
         .iter()
@@ -694,10 +752,10 @@ async fn create_view_table(conn: &Connection, view: &View, feed: &Feed) -> Resul
 async fn apply_view(
     conn: &Connection,
     view: &View,
-    feed: &Feed,
+    source: &Source,
     batch: Option<u64>,
 ) -> Result<(), EngineError> {
-    let schema = view.schema(feed);
+    let schema = view.schema(source);
     let table = view_table(&view.name);
     let columns: Vec<&str> = schema.columns.iter().map(|c| c.name.as_str()).collect();
     let all = names(&columns);

@@ -67,7 +67,7 @@ pub struct CouchSource {
 }
 
 impl CouchSource {
-    /// `conn_str` is the database URL, such as `https://user:pass@host:5984/medic`.
+    /// `conn_str` is the database URL, such as `https://user:pass@host:5984/db`.
     /// `selector` is the JSON body of the `_selector` filter.
     pub fn new(conn_str: &str, selector: &str) -> Result<Self, SourceError> {
         let mut url = Url::parse(conn_str)

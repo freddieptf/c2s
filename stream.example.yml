@@ -13,45 +13,74 @@ sinks:
     url_env: PG_URL # the connection string is read from this variable
     schema: c2s # default: public
 
+# A feed is one stream of changes from one CouchDB database. It can carry
+# several types of documents; each type is a source with its own fields.
 feeds:
-  - id: death_report
+  - id: primary
+    url_env: CONN_STR # the CouchDB address is read from this variable (default CONN_STR)
     # Body of the _changes request, as JSON.
     selector: |
-      { "selector": { "form": "death_report" } }
-    # Columns stored per document. `expr` is an SQLite expression over `doc`.
-    fields:
-      - name: id
-        expr: doc->>'_id'
-        type: text
-      - name: patient_id
-        expr: doc->'fields'->>'patient_id'
-        type: text
-      - name: date_of_death
-        expr: doc->'fields'->'group_death'->>'date_of_death'
-        type: timestamp
-      - name: place_of_death
-        expr: doc->'fields'->'group_death'->>'place_of_death'
-        type: text
+      { "selector": { "_id": { "$gt": null } } }
+    sources:
+      - id: item
+        # SQLite condition over `doc`. Documents that do not match are not kept.
+        where: doc->>'type' = 'item'
+        # Columns stored per document. `expr` is an SQLite expression over `doc`.
+        fields:
+          - name: id
+            expr: doc->>'_id'
+            type: text
+          - name: owner_id
+            expr: doc->'data'->>'owner_id'
+            type: text
+          - name: created
+            expr: doc->'data'->'meta'->>'created'
+            type: timestamp
+          - name: label
+            expr: doc->'data'->'meta'->>'label'
+            type: text
+      - id: entry
+        where: doc->>'type' = 'entry'
+        fields:
+          - name: id
+            expr: doc->>'_id'
+            type: text
+          - name: owner_id
+            expr: doc->'data'->>'owner_id'
+            type: text
+
+  # Another database with the same types of documents. It reads from its own
+  # address and fills the same sources, whose rows then also have a `feed`
+  # column, because ids can repeat between databases. Copy views of such a
+  # source need `feed` in their key. To try it, remove the "#" marks and add
+  # `feed` to the key of the item view below.
+  # - id: secondary
+  #   url_env: SECONDARY_CONN_STR
+  #   like: primary
 
 views:
   # A copy: one row per document.
-  - name: death_report
-    from: death_report
+  - name: item
+    from: item # a source
     key: [id]
-    fields: [id, patient_id, date_of_death, place_of_death] # default: all
+    fields: [id, owner_id, created, label] # default: all
     sinks: [local, warehouse] # default: all sinks
 
   # An aggregate: counts and sums per group.
-  - name: deaths_by_month
-    from: death_report
+  - name: items_by_month
+    from: item
     sinks: [warehouse]
     group_by:
       - name: month
-        expr: strftime('%Y-%m', date_of_death)
+        expr: strftime('%Y-%m', created)
     aggregates:
-      - name: home_deaths
-        count: patient_id
-        where: place_of_death = 'home'
-      - name: hf_deaths
-        count: patient_id
-        where: place_of_death = 'health_facility'
+      - name: count_alpha
+        count: owner_id
+        where: label = 'alpha'
+      - name: count_beta
+        count: owner_id
+        where: label = 'beta'
+
+  - name: entries
+    from: entry
+    key: [id]
