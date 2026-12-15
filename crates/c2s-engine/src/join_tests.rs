@@ -41,6 +41,12 @@ views:
     fields: [id, label, owner__name, owner__region]
     key: [id]
     sinks: [a]
+  - name: owner_items
+    from: owner
+    join: {source: item, kind: left, on: {id: owner_id}}
+    fields: [id, name, item__id, item__label]
+    key: [id, item__id]
+    sinks: [a]
   - name: by_region
     from: item
     join: {source: owner, on: {owner_id: id}}
@@ -164,6 +170,30 @@ fn all_items(model: &Model) -> Vec<Vec<Value>> {
     sorted(rows)
 }
 
+/// Each owner with each of its items, or with an empty id when it has none.
+fn owner_items(model: &Model) -> Vec<Vec<Value>> {
+    let mut rows = vec![];
+    for (id, (name, _)) in &model.owners {
+        let items: Vec<_> = model
+            .items
+            .iter()
+            .filter(|(_, (owner, ..))| owner == &Some(*id))
+            .collect();
+        if items.is_empty() {
+            rows.push(vec![text(Some(id)), text(Some(name)), text(Some("")), Null]);
+        }
+        for (item, (_, label, _)) in items {
+            rows.push(vec![
+                text(Some(id)),
+                text(Some(name)),
+                text(Some(item)),
+                text(Some(label)),
+            ]);
+        }
+    }
+    sorted(rows)
+}
+
 fn by_region(model: &Model) -> Vec<Vec<Value>> {
     let mut groups: BTreeMap<Option<&str>, (i64, i64)> = BTreeMap::new();
     for (_, _, amount, owner) in model.joined() {
@@ -281,13 +311,7 @@ impl Harness {
     /// The engine's rows and the sink's rows of each view, against the model.
     async fn check(&self, model: &Model, views: &[&str], context: &str) {
         for name in views {
-            let expected = match *name {
-                "owned" => owned(model),
-                "all_items" => all_items(model),
-                "by_region" => by_region(model),
-                "by_region_left" => by_region_left(model),
-                other => panic!("{other}"),
-            };
+            let expected = expected(name, model);
             let engine = sorted(self.engine.view_rows(name).await.unwrap());
             assert_eq!(engine, expected, "{context}: engine {name}");
             assert_eq!(self.sink.rows(name), expected, "{context}: sink {name}");
@@ -295,7 +319,24 @@ impl Harness {
     }
 }
 
-const ALL: [&str; 4] = ["owned", "all_items", "by_region", "by_region_left"];
+const ALL: [&str; 5] = [
+    "owned",
+    "all_items",
+    "owner_items",
+    "by_region",
+    "by_region_left",
+];
+
+fn expected(name: &str, model: &Model) -> Vec<Vec<Value>> {
+    match name {
+        "owned" => owned(model),
+        "all_items" => all_items(model),
+        "owner_items" => owner_items(model),
+        "by_region" => by_region(model),
+        "by_region_left" => by_region_left(model),
+        other => panic!("{other}"),
+    }
+}
 
 #[tokio::test]
 async fn rows_join_as_either_side_arrives_changes_and_leaves() {
@@ -393,12 +434,7 @@ async fn joined_views_match_a_reference_model() {
             h.push(&ops).await;
             let context = format!("seed {seed} step {step}");
             for name in ALL {
-                let expected = match name {
-                    "owned" => owned(&model),
-                    "all_items" => all_items(&model),
-                    "by_region" => by_region(&model),
-                    _ => by_region_left(&model),
-                };
+                let expected = expected(name, &model);
                 let engine = sorted(h.engine.view_rows(name).await.unwrap());
                 assert_eq!(engine, expected, "{context}: engine {name}");
             }
@@ -485,16 +521,29 @@ fn joins_are_checked() {
     ))
     .is_err());
 
-    // A left join's right side can be missing, so it cannot be the key.
-    let left = "{source: owner, kind: left, on: {owner_id: id}}";
-    assert!(parse(&view(
-        left,
-        "    fields: [id, owner__id]\n    key: [owner__id]\n"
-    ))
-    .is_err());
-    assert!(parse(&view(left, "    fields: [id, owner__id]\n    key: [id]\n")).is_ok());
-    let inner_right = "    fields: [id, owner__id]\n    key: [id, owner__id]\n";
-    assert!(parse(&view(good, inner_right)).is_ok());
+    // Joining on the right document's id, or on a field that holds it, gives
+    // at most one match. Anything else needs a field of the right source in
+    // the key to tell the matches apart.
+    assert!(parse(&view("{source: owner, on: {owner_id: _id}}", copy)).is_ok());
+    let several = "{source: owner, on: {owner_id: region}}";
+    assert!(parse(&view(several, copy)).is_err(), "several matches");
+    let with_right = "    fields: [id, owner__id]\n    key: [id, owner__id]\n";
+    assert!(parse(&view(several, with_right)).is_ok());
+
+    // A left row with no match shows an empty string for a right key column,
+    // so that column has to be text.
+    let left_several = "{source: owner, kind: left, on: {owner_id: region}}";
+    assert!(parse(&view(left_several, with_right)).is_ok());
+    let owner_items = |key: &str| {
+        format!(
+            "views:\n  - name: v\n    from: owner\n    sinks: [a]\n    fields: [id, item__id, item__amount]\n    key: {key}\n    join: {{source: item, kind: left, on: {{id: owner_id}}}}\n"
+        )
+    };
+    assert!(parse(&owner_items("[id, item__id]")).is_ok());
+    assert!(
+        parse(&owner_items("[id, item__amount]")).is_err(),
+        "an integer"
+    );
 
     // min and max need the rows of one source.
     let aggregate = |function: &str| {
@@ -506,4 +555,163 @@ fn joins_are_checked() {
     assert!(parse(&view(good, &aggregate("count_distinct: owner__name"))).is_ok());
     assert!(parse(&view(good, &aggregate("min: amount, type: integer"))).is_err());
     assert!(parse(&view(good, &aggregate("max: amount, type: integer"))).is_err());
+}
+
+/// Views over the same join share its indexes.
+#[tokio::test]
+async fn views_over_one_join_share_its_indexes() {
+    let h = Harness::new(false).await;
+    let mut rows = h
+        .engine
+        .conn
+        .query(
+            "SELECT name FROM sqlite_master WHERE type = 'index' AND name LIKE 'j\\_%' ESCAPE '\\'",
+            (),
+        )
+        .await
+        .unwrap();
+    let mut names = vec![];
+    while let Some(row) = rows.next().await.unwrap() {
+        names.push(row.get::<String>(0).unwrap());
+    }
+    names.sort();
+    // Five views, two indexes: item.owner_id and owner.id, whichever side reads.
+    assert_eq!(names, ["j_item__owner_id", "j_owner__id"]);
+}
+
+fn shared_yaml() -> String {
+    format!(
+        r#"state: ":memory:"
+feeds:
+  - id: main
+    selector: '{{"selector": {{"_id": {{"$gt": null}}}}}}'
+    sources:{ITEM}{OWNER}
+  - id: second
+    like: main
+    url_env: SECOND
+sinks:
+  - {{id: a, type: sqlite, path: a.db}}
+views:
+  - name: pairs
+    from: item
+    join: {{source: owner, kind: left, on: {{owner_id: id, feed: feed}}}}
+    fields: [id, label, owner__name]
+    key: [feed, id]
+    sinks: [a]
+  - name: by_name
+    from: item
+    join: {{source: owner, on: {{owner_id: id, feed: feed}}}}
+    sinks: [a]
+    group_by:
+      - {{name: name, expr: owner__name}}
+    aggregates:
+      - {{name: items, count: id}}
+"#
+    )
+}
+
+fn text_of(s: &str) -> Value {
+    Text(s.into())
+}
+
+fn change(op: &Op, rev: &str) -> DocChange {
+    let (id, doc) = match *op {
+        Item(id, owner, label, amount) => (
+            id,
+            json!({"_id": id, "_rev": rev, "type": "item",
+                   "data": {"owner": owner, "label": label, "amount": amount}}),
+        ),
+        Owner(id, name, region) => (
+            id,
+            json!({"_id": id, "_rev": rev, "type": "owner", "name": name, "region": region}),
+        ),
+        Delete(id) => (id, json!({"_id": id, "_rev": rev, "_deleted": true})),
+    };
+    DocChange {
+        id: id.into(),
+        rev: rev.into(),
+        deleted: matches!(op, Delete(_)),
+        doc,
+    }
+}
+
+/// Two feeds with the same shape fill the same sources, whose ids can repeat.
+/// Rows only meet others of their own feed.
+#[tokio::test]
+async fn feeds_that_share_sources_join_within_each_feed() {
+    let mut h = Harness::open(Config::parse(&shared_yaml()).unwrap()).await;
+    let mut put = |feed: &'static str, ops: Vec<Op>| {
+        h.batches += 1;
+        let rev = format!("{}-x", h.batches);
+        let batch = Batch {
+            seq: format!("{}-s", h.batches),
+            changes: ops.iter().map(|op| change(op, &rev)).collect(),
+        };
+        let engine = h.engine.clone();
+        async move { engine.apply_batch(feed, &batch).await.unwrap() }
+    };
+    // The same ids in both databases, with different owners behind them.
+    put(
+        "main",
+        vec![Item("i1", Some("o1"), "x", 1), Owner("o1", "Ann", None)],
+    )
+    .await;
+    put(
+        "second",
+        vec![Item("i1", Some("o1"), "y", 2), Owner("o1", "Bo", None)],
+    )
+    .await;
+    h.engine.deliver("a", &*h.sink).await.unwrap();
+    let pairs = sorted(vec![
+        vec![text_of("main"), text_of("i1"), text_of("x"), text_of("Ann")],
+        vec![
+            text_of("second"),
+            text_of("i1"),
+            text_of("y"),
+            text_of("Bo"),
+        ],
+    ]);
+    assert_eq!(sorted(h.engine.view_rows("pairs").await.unwrap()), pairs);
+    assert_eq!(h.sink.rows("pairs"), pairs);
+
+    // One feed's owner leaves: only its own item is left without one.
+    let mut put = |feed: &'static str, ops: Vec<Op>| {
+        h.batches += 1;
+        let rev = format!("{}-x", h.batches);
+        let batch = Batch {
+            seq: format!("{}-s", h.batches),
+            changes: ops.iter().map(|op| change(op, &rev)).collect(),
+        };
+        let engine = h.engine.clone();
+        async move { engine.apply_batch(feed, &batch).await.unwrap() }
+    };
+    put("main", vec![Delete("o1")]).await;
+    h.engine.deliver("a", &*h.sink).await.unwrap();
+    let pairs = sorted(vec![
+        vec![text_of("main"), text_of("i1"), text_of("x"), Null],
+        vec![
+            text_of("second"),
+            text_of("i1"),
+            text_of("y"),
+            text_of("Bo"),
+        ],
+    ]);
+    assert_eq!(h.sink.rows("pairs"), pairs);
+    assert_eq!(
+        h.sink.rows("by_name"),
+        vec![vec![text_of("Bo"), Integer(1)]]
+    );
+}
+
+#[test]
+fn shared_sources_are_joined_with_their_feed() {
+    // Without `feed: feed`, ids that repeat between feeds would meet.
+    let without = shared_yaml().replace("on: {owner_id: id, feed: feed}", "on: {owner_id: id}");
+    assert!(Config::parse(&without).is_err());
+    // A shared source cannot be joined to one that is not.
+    let mixed = shared_yaml().replace(
+        "on: {owner_id: id, feed: feed}",
+        "on: {owner_id: id, feed: id}",
+    );
+    assert!(Config::parse(&mixed).is_err());
 }

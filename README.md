@@ -123,7 +123,7 @@ A view is a copy or an aggregate.
 | Key | Meaning |
 |---|---|
 | `source` | The right source. Not the same as `from`. |
-| `on` | Required. Pairs of `left field: right field` that must be equal. They must have the same type. A NULL never matches. |
+| `on` | Required. Pairs of `left field: right field` that must be equal. They must have the same type. A NULL never matches. `_id` stands for the document's own id. |
 | `kind` | `inner` (default) keeps only rows that have a match. `left` keeps every left row, with NULL for the right source's fields when nothing matches. |
 
 In the view, the left source's fields keep their names and the right source's are named `<source>__<field>`, for instance `owner__name`. Use these names in `fields`, `key`, and in the expressions of `group_by` and aggregates.
@@ -138,12 +138,12 @@ In the view, the left source's fields keep their names and the right source's ar
 
 The two sources can come from the same feed or from different ones. A change on either side updates the view: renaming an owner updates every row of its items, and an item that is pointed at another owner moves. With a `left` join, a row switches between matched and unmatched as owners come and go.
 
-- A copy view's `key` has to identify one row of the join. If an item can match several owners, include the right side's key as well, or the second match is rejected as a duplicate.
-- With a `left` join, `key` can only use fields of the left source, since the right side may be missing.
+- A copy view's `key` has to identify one row of the join. Joining on the right source's `_id` (or on a field defined as `doc->>'_id'`) gives at most one match per left row, so the left source's key is enough. For any other join, `key` has to include a field of the right source, such as `owner__id`, and c2s refuses the config if it does not.
+- With a `left` join, a left row that has no match shows an empty string in a key column from the right source, since a key cannot be NULL. Such a column has to be text, and a matched row must not have NULL there.
+- Sources filled by several feeds (`like`) can be joined to each other, with `feed: feed` in `on`, so that rows only meet others of their own feed. The view's key then includes `feed` as usual. A shared source cannot be joined to one that is not.
 - `min` and `max` are not supported over a join. `count`, `sum`, `avg` and `count_distinct` are.
-- Sources filled by several feeds (`like`) cannot be joined.
 - One join per view, between two sources. Joining three or more is not supported.
-- Each side is kept indexed on its join fields, which uses some extra space in the state file.
+- Each side is kept indexed on its join fields, which uses some extra space in the state file. Views that join the same fields share those indexes.
 - Adding a join view to existing state fills it from the stored rows.
 
 **`aggregates[]`**

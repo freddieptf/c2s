@@ -1109,12 +1109,14 @@ fn the_example_config_is_valid() {
     assert_eq!(config.views.len(), 4);
     assert_eq!(config.sources.len(), 3);
 
-    // The commented-out second feed works once it is switched on, without
-    // the join, which needs sources of one feed.
+    // The commented-out second feed works once it is switched on, with the
+    // join also matching on `feed`.
     let on = text
-        .split("  # A join")
-        .next()
-        .unwrap()
+        .replace("on: { owner_id: id }", "on: { owner_id: id, feed: feed }")
+        .replace(
+            "    fields: [id, label, owner__name]\n    key: [id]",
+            "    fields: [id, label, owner__name]\n    key: [feed, id]",
+        )
         .replace("  # - id: secondary", "  - id: secondary")
         .replace(
             "  #   url_env: SECONDARY_CONN_STR",

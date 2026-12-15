@@ -90,8 +90,13 @@ pub struct Join {
     /// The right source.
     pub source: String,
     pub kind: JoinKind,
-    /// Pairs of a left field and the right field it must equal.
+    /// Pairs of a left field and the right field it must equal. `_id` stands
+    /// for the document's own id.
     pub on: Vec<(String, String)>,
+    /// Whether a left row can match at most one right row, because the join
+    /// is on the right document's id. Otherwise a view's key has to tell the
+    /// matches apart.
+    pub one: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -106,6 +111,20 @@ impl Join {
     /// The name the right source's field has in the joined row.
     pub fn field_name(&self, field: &str) -> String {
         format!("{}__{field}", self.source)
+    }
+}
+
+impl View {
+    /// The key columns that come from the right source of a join.
+    pub fn right_key(&self) -> Vec<String> {
+        let (Some(join), ViewKind::Copy { key, .. }) = (&self.join, &self.kind) else {
+            return vec![];
+        };
+        let prefix = join.field_name("");
+        key.iter()
+            .filter(|k| k.starts_with(&prefix))
+            .cloned()
+            .collect()
     }
 }
 
@@ -173,6 +192,23 @@ impl Function {
 }
 
 impl Source {
+    /// Whether `name` holds the document's own id, which no other document of
+    /// the same feed has.
+    pub fn is_doc_id(&self, name: &str) -> bool {
+        name == "_id"
+            || self
+                .field(name)
+                .is_some_and(|f| f.expr.replace(' ', "") == "doc->>'_id'")
+    }
+
+    /// The type of a field, or of `_id`.
+    pub fn type_of(&self, name: &str) -> Option<ColumnType> {
+        match name {
+            "_id" => Some(ColumnType::Text),
+            _ => self.field(name).map(|f| f.ty),
+        }
+    }
+
     pub fn shared(&self) -> bool {
         self.feeds.len() > 1
     }
@@ -612,8 +648,8 @@ fn join_input(
     if right.id == left.id {
         return Err("a source cannot be joined to itself".into());
     }
-    if left.shared() || right.shared() {
-        return Err("joins do not support sources filled by several feeds".into());
+    if left.shared() != right.shared() {
+        return Err("a source filled by several feeds can only be joined to another one".into());
     }
     let kind = match raw.kind.as_deref() {
         None | Some("inner") => JoinKind::Inner,
@@ -629,20 +665,30 @@ fn join_input(
     }
     let mut on = Vec::new();
     for (l, r) in raw.on {
-        let (Some(lf), Some(rf)) = (left.field(&l), right.field(&r)) else {
+        let (Some(lt), Some(rt)) = (left.type_of(&l), right.type_of(&r)) else {
             return Err(format!("`join.on` has unknown fields {l} and {r}"));
         };
-        if lf.ty != rf.ty {
+        if lt != rt {
             return Err(format!(
                 "`join.on` compares {l} and {r}, which differ in type"
             ));
         }
         on.push((l, r));
     }
+    // Ids repeat between the feeds of a shared source, so rows only match
+    // within one feed.
+    let same_feed = on.iter().any(|(l, r)| l == "feed" && r == "feed");
+    if left.shared() && !same_feed {
+        return Err(
+            "sources filled by several feeds must be joined on `feed: feed` as well".into(),
+        );
+    }
+    let one = on.iter().any(|(_, r)| right.is_doc_id(r)) && (same_feed || !right.shared());
     let join = Join {
         source: right.id.clone(),
         kind,
         on,
+        one,
     };
     let right_fields = right.fields.iter().map(|f| Field {
         name: join.field_name(&f.name),
@@ -650,7 +696,8 @@ fn join_input(
     });
     let input = Source {
         id: format!("{view}__joined"),
-        feeds: vec![],
+        // Rows of a shared source are told apart by their feed.
+        feeds: left.feeds.clone(),
         filter: None,
         fields: left.fields.iter().cloned().chain(right_fields).collect(),
     };
@@ -702,14 +749,25 @@ fn view(raw: RawView, sources: &[Source], sinks: &[&str]) -> Result<View, String
                     feed.id
                 ));
             }
-            // The right side of a left join can be missing, which a key cannot be.
-            let on_the_right = |k: &String| left.field(k).is_none();
-            if join.as_ref().is_some_and(|j| j.kind == JoinKind::Left)
-                && key.iter().any(on_the_right)
-            {
-                return Err(
-                    "with a left join, `key` can only use fields of the left source".into(),
-                );
+            if let Some(join) = &join {
+                let on_the_right: Vec<&String> =
+                    key.iter().filter(|k| left.field(k).is_none()).collect();
+                if !join.one && on_the_right.is_empty() {
+                    return Err(format!(
+                        "a row can match several rows of {0}, so `key` needs one of its fields \
+                         (as `{0}__<field>`), or join on {0}'s `_id`",
+                        join.source
+                    ));
+                }
+                // A left row with no match has nothing there, shown as an empty string.
+                for k in on_the_right.iter().filter(|_| join.kind == JoinKind::Left) {
+                    if feed.field(k).is_some_and(|f| f.ty != ColumnType::Text) {
+                        return Err(format!(
+                            "with a left join, a key column from the right source must be \
+                             text, and {k} is not"
+                        ));
+                    }
+                }
             }
             ViewKind::Copy { columns, key }
         }

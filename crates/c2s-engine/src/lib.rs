@@ -257,7 +257,7 @@ impl Engine {
                     create_view_table(&tx, view, source).await?;
                     if let Some(join) = &view.join {
                         let (left, right) = self.sides(view, join);
-                        for statement in join::indexes(&view.name, left, right, join) {
+                        for statement in join::indexes(left, right, join) {
                             tx.execute(&statement, ()).await?;
                         }
                     }
@@ -302,7 +302,7 @@ impl Engine {
             )];
         };
         let (left, right) = self.sides(view, join);
-        join::all_rows(left, right, join)
+        join::all_rows(left, right, join, &view.right_key())
     }
 
     /// The source position to resume a feed from.
@@ -817,8 +817,8 @@ async fn apply_joined(
     batch: u64,
 ) -> Result<(), EngineError> {
     let statements = match changed == left.id {
-        true => join::from_left(left, right, join),
-        false => join::from_right(left, right, join),
+        true => join::from_left(left, right, join, &view.right_key()),
+        false => join::from_right(left, right, join, &view.right_key()),
     };
     conn.execute("ALTER TABLE _changes RENAME TO _side", ())
         .await?;

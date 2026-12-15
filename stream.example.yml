@@ -62,8 +62,8 @@ feeds:
   # address and fills the same sources, whose rows then also have a `feed`
   # column, because ids can repeat between databases. Copy views of such a
   # source need `feed` in their key. To try it, remove the "#" marks and add
-  # `feed` to the key of the item view below. Joins need sources filled by one
-  # feed, so also remove the item_owner view at the end.
+  # `feed` to the key of the item view below. In the item_owner view at the end,
+  # also add `feed: feed` to `on` and `feed` to its key.
   # - id: secondary
   #   url_env: SECONDARY_CONN_STR
   #   like: primary
@@ -112,5 +112,5 @@ views:
       kind: left
       on: { owner_id: id } # item.owner_id = owner.id
     fields: [id, label, owner__name]
-    key: [id] # with a left join, only fields of the left source
+    key: [id] # enough, as joining on the owner's id matches at most one owner
     sinks: [local]

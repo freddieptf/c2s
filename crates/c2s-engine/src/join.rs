@@ -49,28 +49,57 @@ fn right_columns(right: &Source, join: &Join, alias: &str) -> String {
         .join(", ")
 }
 
-fn missing_columns(right: &Source) -> String {
-    vec!["NULL"; right.fields.len()].join(", ")
+/// The right fields of a left row that has no match. They are NULL, except
+/// key columns of the view, which cannot be: those are empty strings.
+fn missing_columns(right: &Source, join: &Join, fill: &[String]) -> String {
+    right
+        .fields
+        .iter()
+        .map(|f| match fill.contains(&join.field_name(&f.name)) {
+            true => "''",
+            false => "NULL",
+        })
+        .collect::<Vec<_>>()
+        .join(", ")
 }
 
-/// Indexes that let one side be looked up by the other's changes.
-pub fn indexes(view: &str, left: &Source, right: &Source, join: &Join) -> Vec<String> {
-    let index = |side: &str, source: &Source, fields: Vec<&String>| {
+/// The columns that tell the rows of a source apart.
+fn identity(source: &Source) -> Vec<&'static str> {
+    match source.shared() {
+        true => vec!["_id", "feed"],
+        false => vec!["_id"],
+    }
+}
+
+/// Indexes that let one side be looked up by the other's changes. They are
+/// named by what they cover, so that views joining the same fields share them.
+pub fn indexes(left: &Source, right: &Source, join: &Join) -> Vec<String> {
+    let index = |source: &Source, fields: Vec<&String>| {
+        let columns: Vec<String> = fields.iter().map(|f| q(f)).collect();
+        let name = format!(
+            "j_{}__{}",
+            source.id,
+            fields
+                .iter()
+                .map(|f| f.as_str())
+                .collect::<Vec<_>>()
+                .join("_")
+        );
         format!(
             "CREATE INDEX IF NOT EXISTS {} ON {} ({})",
-            q(&format!("j_{view}__{side}")),
+            q(&name),
             feed_table(&source.id),
-            fields.iter().map(|f| q(f)).collect::<Vec<_>>().join(", ")
+            columns.join(", ")
         )
     };
     vec![
-        index("left", left, join.on.iter().map(|(l, _)| l).collect()),
-        index("right", right, join.on.iter().map(|(_, r)| r).collect()),
+        index(left, join.on.iter().map(|(l, _)| l).collect()),
+        index(right, join.on.iter().map(|(_, r)| r).collect()),
     ]
 }
 
 /// The joined rows that the changes of the left source make or unmake.
-pub fn from_left(left: &Source, right: &Source, join: &Join) -> Vec<String> {
+pub fn from_left(left: &Source, right: &Source, join: &Join, fill: &[String]) -> Vec<String> {
     let rows = feed_table(&right.id);
     let found = matches(join, "s", "r");
     let columns = left_columns(left, "s");
@@ -82,14 +111,14 @@ pub fn from_left(left: &Source, right: &Source, join: &Join) -> Vec<String> {
         select += &format!(
             " UNION ALL SELECT s._weight, s._id, {columns}, {} FROM _side s
               WHERE NOT EXISTS (SELECT 1 FROM {rows} r WHERE {found})",
-            missing_columns(right)
+            missing_columns(right, join, fill)
         );
     }
     vec![format!("CREATE TEMP TABLE _changes AS {select}")]
 }
 
 /// The joined rows that the changes of the right source make or unmake.
-pub fn from_right(left: &Source, right: &Source, join: &Join) -> Vec<String> {
+pub fn from_right(left: &Source, right: &Source, join: &Join, fill: &[String]) -> Vec<String> {
     let rows = feed_table(&left.id);
     let found = matches(join, "l", "s");
     let columns = left_columns(left, "l");
@@ -102,22 +131,37 @@ pub fn from_right(left: &Source, right: &Source, join: &Join) -> Vec<String> {
         // `_n` is how many right rows a left row has now, `_d` how many more
         // than before. It had none before when they are the same.
         let (counted, inner) = (feed_table(&right.id), matches(join, "l", "r"));
+        let ids = identity(left);
+        let slots: Vec<String> = ids
+            .iter()
+            .enumerate()
+            .map(|(i, c)| format!("l.{} AS _l{i}", q(c)))
+            .collect();
+        let group: Vec<String> = ids.iter().map(|c| format!("l.{}", q(c))).collect();
+        let same_row: Vec<String> = ids
+            .iter()
+            .enumerate()
+            .map(|(i, c)| format!("l.{} = x._l{i}", q(c)))
+            .collect();
         sql.push(format!(
             "INSERT INTO _changes
              SELECT (x._n = 0) - (x._n - x._d = 0), l._id, {columns}, {}
-             FROM (SELECT l._id AS _lid, SUM(s._weight) AS _d,
+             FROM (SELECT {}, SUM(s._weight) AS _d,
                           (SELECT COUNT(*) FROM {counted} r WHERE {inner}) AS _n
-                   FROM _side s JOIN {rows} l ON {found} GROUP BY l._id) x
-             JOIN {rows} l ON l._id = x._lid
+                   FROM _side s JOIN {rows} l ON {found} GROUP BY {}) x
+             JOIN {rows} l ON {}
              WHERE (x._n = 0) <> (x._n - x._d = 0)",
-            missing_columns(right)
+            missing_columns(right, join, fill),
+            slots.join(", "),
+            group.join(", "),
+            same_row.join(" AND ")
         ));
     }
     sql
 }
 
 /// Every joined row there is, for a view that is added once rows are stored.
-pub fn all_rows(left: &Source, right: &Source, join: &Join) -> Vec<String> {
+pub fn all_rows(left: &Source, right: &Source, join: &Join, fill: &[String]) -> Vec<String> {
     let (lefts, rights) = (feed_table(&left.id), feed_table(&right.id));
     let found = matches(join, "l", "r");
     let columns = left_columns(left, "l");
@@ -129,7 +173,7 @@ pub fn all_rows(left: &Source, right: &Source, join: &Join) -> Vec<String> {
         select += &format!(
             " UNION ALL SELECT 1, l._id, {columns}, {} FROM {lefts} l
               WHERE NOT EXISTS (SELECT 1 FROM {rights} r WHERE {found})",
-            missing_columns(right)
+            missing_columns(right, join, fill)
         );
     }
     vec![format!("CREATE TEMP TABLE _changes AS {select}")]
