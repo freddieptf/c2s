@@ -43,7 +43,7 @@ Copy `stream.example.yml` to `stream.yml` (ignored by git) and edit it. Unknown 
 | Key | Meaning |
 |---|---|
 | `id` | Feed name. |
-| `selector` | JSON body of the `_changes` request, usually `{"selector": {...}}`. |
+| `selector` | JSON body of the `_changes` request, `{"selector": {...}}`. c2s adds `{"_deleted": true}` as an alternative, because a deleted document keeps no fields for a selector to match. |
 | `fields[]` | Columns stored for each document. |
 
 **`feeds[].fields[]`**
@@ -110,4 +110,3 @@ Postgres tests run only when `PG_TEST_URL` is set, for example `postgres://postg
 
 - Postgres connections are not encrypted and do not reconnect.
 - A value a sink rejects stalls that view for that sink until the data is fixed.
-- Whether deletions arrive through a `_selector` filter when the tombstone lacks the selected field is untested against a real server.

@@ -63,6 +63,8 @@ pub struct Engine {
     notify: watch::Sender<u64>,
     /// Pause after a failed delivery, doubling up to the second value.
     retry: (Duration, Duration),
+    /// About how many changed rows go to a sink in one call.
+    max_rows: usize,
 }
 
 fn sqlite_type(ty: ColumnType) -> &'static str {
@@ -92,6 +94,9 @@ fn names(columns: &[&str]) -> String {
 impl Engine {
     pub async fn open(config: Config) -> Result<Engine, EngineError> {
         let conn = Builder::new_local(&config.state).build().await?.connect()?;
+        // Others may read the file while we write, and the reverse.
+        conn.query("PRAGMA journal_mode = WAL", ()).await?;
+        conn.query("PRAGMA busy_timeout = 5000", ()).await?;
         conn.execute_batch(
             "CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
              CREATE TABLE IF NOT EXISTS outbox (
@@ -109,6 +114,7 @@ impl Engine {
             lock: Mutex::new(()),
             notify: watch::channel(0).0,
             retry: (Duration::from_secs(1), Duration::from_secs(60)),
+            max_rows: 10_000,
         };
         engine.set_up().await?;
         let batch = engine.batch().await?;
@@ -118,6 +124,12 @@ impl Engine {
 
     pub fn with_retry(mut self, initial: Duration, max: Duration) -> Self {
         self.retry = (initial, max);
+        self
+    }
+
+    /// Sets about how many changed rows go to a sink in one call.
+    pub fn with_max_rows(mut self, max_rows: usize) -> Self {
+        self.max_rows = max_rows;
         self
     }
 
@@ -430,7 +442,10 @@ impl Engine {
                     sent = true;
                 }
             }
-            while let Some((batch, changes)) = self.next_outbox(&view.name, position).await? {
+            while let Some((batch, changes)) = self
+                .next_outbox(&view.name, position, self.max_rows)
+                .await?
+            {
                 sink.apply(&schema, batch, &changes).await?;
                 self.ack(sink_id, &view.name, batch).await?;
                 position = batch;
@@ -467,31 +482,55 @@ impl Engine {
     }
 
     /// The oldest batch of a view's outbox after `position`, as changes.
+    /// The outbox of a view after `position`, as one set of changes. Takes
+    /// whole batches in order until about `max_rows` rows are collected, and
+    /// returns the number of the last one. A row that one batch adds and a
+    /// later one removes (or the other way round) is left out, so the sink
+    /// does the work of the result rather than of every step.
     async fn next_outbox(
         &self,
         view: &str,
         position: u64,
+        max_rows: usize,
     ) -> Result<Option<(u64, Vec<Change>)>, EngineError> {
         let _guard = self.lock.lock().await;
-        let mut rows = self
+        let mut counts = self
             .conn
             .query(
-                "SELECT batch, op, row FROM outbox WHERE view = ?1
-                 AND batch = (SELECT MIN(batch) FROM outbox WHERE view = ?1 AND batch > ?2)",
+                "SELECT batch, COUNT(*) FROM outbox WHERE view = ?1 AND batch > ?2
+                 GROUP BY batch ORDER BY batch",
                 params![view, position as i64],
             )
             .await?;
-        let mut batch = 0;
+        let (mut last, mut total) = (0, 0usize);
+        while let Some(row) = counts.next().await? {
+            if last > 0 && total >= max_rows {
+                break;
+            }
+            last = row.get::<i64>(0)? as u64;
+            total += row.get::<i64>(1)? as usize;
+        }
+        if last == 0 {
+            return Ok(None);
+        }
+        let mut rows = self
+            .conn
+            .query(
+                "SELECT SUM(op), row FROM outbox
+                 WHERE view = ?1 AND batch > ?2 AND batch <= ?3
+                 GROUP BY row HAVING SUM(op) <> 0",
+                params![view, position as i64, last as i64],
+            )
+            .await?;
         let mut changes = Vec::new();
         while let Some(row) = rows.next().await? {
-            batch = row.get::<i64>(0)? as u64;
-            let values = decode_row(&row.get::<String>(2)?)?;
-            changes.push(match row.get::<i64>(1)? {
-                -1 => Change::Delete(values),
+            let values = decode_row(&row.get::<String>(1)?)?;
+            changes.push(match row.get::<i64>(0)? {
+                n if n < 0 => Change::Delete(values),
                 _ => Change::Insert(values),
             });
         }
-        Ok((batch > 0).then_some((batch, changes)))
+        Ok(Some((last, changes)))
     }
 
     /// Records that a sink has a view up to `batch`, and drops outbox rows

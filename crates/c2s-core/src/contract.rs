@@ -34,6 +34,7 @@ macro_rules! sink_contract_tests {
             repeated_batch_is_ignored,
             older_batch_is_ignored,
             batches_may_skip,
+            empty_batch_records_position,
             failed_batch_applies_nothing,
             null_keys,
             nulls_in_other_columns,
@@ -239,6 +240,15 @@ pub async fn batches_may_skip<S: Inspect>(sink: &S) {
     sink.apply(&schema, 7, &[insert("b", 1)]).await.unwrap();
     expect(sink, &schema, vec![item("a", 1), item("b", 1)]).await;
     assert_eq!(sink.position(&schema.name).await.unwrap(), 7);
+}
+
+pub async fn empty_batch_records_position<S: Inspect>(sink: &S) {
+    let schema = items(&unique("empty"), &["id"]);
+    sink.prepare(&schema).await.unwrap();
+    sink.apply(&schema, 1, &[insert("a", 1)]).await.unwrap();
+    sink.apply(&schema, 4, &[]).await.unwrap();
+    expect(sink, &schema, vec![item("a", 1)]).await;
+    assert_eq!(sink.position(&schema.name).await.unwrap(), 4);
 }
 
 pub async fn failed_batch_applies_nothing<S: Inspect>(sink: &S) {

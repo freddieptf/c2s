@@ -17,6 +17,8 @@ use Value::{Integer, Null, Real, Text};
 struct MemorySink {
     views: StdMutex<HashMap<String, MemView>>,
     down: AtomicBool,
+    /// Calls that reached a view, and the changes they carried.
+    calls: StdMutex<HashMap<String, (usize, usize)>>,
 }
 
 struct MemView {
@@ -30,6 +32,16 @@ impl MemorySink {
         let mut rows = self.views.lock().unwrap()[view].rows.clone();
         rows.sort_by_key(|r| format!("{r:?}"));
         rows
+    }
+
+    /// How many calls a view got, and how many changes they carried.
+    fn calls(&self, view: &str) -> (usize, usize) {
+        self.calls
+            .lock()
+            .unwrap()
+            .get(view)
+            .copied()
+            .unwrap_or_default()
     }
 
     fn set_down(&self, down: bool) {
@@ -77,6 +89,12 @@ impl Sink for MemorySink {
     ) -> Result<(), SinkError> {
         if self.down.load(Ordering::SeqCst) {
             return Err(SinkError::Backend("down".into()));
+        }
+        {
+            let mut calls = self.calls.lock().unwrap();
+            let entry = calls.entry(schema.name.clone()).or_default();
+            entry.0 += 1;
+            entry.1 += changes.len();
         }
         let plan = plan(schema, changes)?;
         let mut views = self.views.lock().unwrap();
@@ -147,7 +165,7 @@ fn yaml(state: &str, views: &[&str]) -> String {
         "state: {state:?}
 feeds:
   - id: death_report
-    selector: '{{}}'
+    selector: '{{\"selector\": {{\"form\": \"death_report\"}}}}'
 {FIELDS}
 sinks:
   - {{id: a, type: sqlite, path: a.db}}
@@ -192,6 +210,11 @@ struct Harness {
 impl Harness {
     async fn new(views: &[&str]) -> Self {
         Self::with(Engine::open(config(":memory:", views)).await.unwrap()).await
+    }
+
+    async fn new_with_rows(views: &[&str], max_rows: usize) -> Self {
+        let engine = Engine::open(config(":memory:", views)).await.unwrap();
+        Self::with(engine.with_max_rows(max_rows)).await
     }
 
     async fn with(engine: Engine) -> Self {
@@ -761,7 +784,12 @@ async fn views_match_a_reference_model() {
             state = state.wrapping_mul(6364136223846793005).wrapping_add(1);
             (state >> 33) as usize % n
         };
-        let mut h = Harness::new(&[DEATHS, BY_MONTH, BY_PLACE]).await;
+        // Small caps force deliveries to join few batches, large ones many.
+        let mut h = Harness::new_with_rows(
+            &[DEATHS, BY_MONTH, BY_PLACE],
+            [1, 3, 10, 10_000][seed as usize % 4],
+        )
+        .await;
         let mut model = Model::new();
         let mut last: Vec<Op> = vec![];
 
@@ -995,4 +1023,91 @@ fn the_example_config_is_valid() {
     let config = Config::parse(&text).unwrap();
     assert_eq!(config.sinks.len(), 2);
     assert_eq!(config.views.len(), 2);
+}
+
+#[test]
+fn selectors_also_match_deletions() {
+    let config = config(":memory:", &[DEATHS]);
+    let body: serde_json::Value = serde_json::from_str(&config.feeds[0].selector).unwrap();
+    assert_eq!(
+        body,
+        json!({"selector": {"$or": [{"form": "death_report"}, {"_deleted": true}]}})
+    );
+
+    // Other keys of the request body are kept.
+    let with_fields = yaml(":memory:", &[DEATHS]).replace(
+        "'{\"selector\": {\"form\": \"death_report\"}}'",
+        "'{\"selector\": {\"form\": \"x\"}, \"fields\": [\"_id\"]}'",
+    );
+    let body: serde_json::Value =
+        serde_json::from_str(&Config::parse(&with_fields).unwrap().feeds[0].selector).unwrap();
+    assert_eq!(body["fields"], json!(["_id"]));
+
+    for bad in ["not json", "[]", "{}", "{\"selector\": 1}"] {
+        let text = yaml(":memory:", &[DEATHS]).replace(
+            "'{\"selector\": {\"form\": \"death_report\"}}'",
+            &format!("'{bad}'"),
+        );
+        assert!(Config::parse(&text).is_err(), "{bad}");
+    }
+}
+
+#[tokio::test]
+async fn a_sink_that_fell_behind_gets_one_call_with_the_result() {
+    let mut h = Harness::new(&[DEATHS, BY_MONTH]).await;
+    // Ten batches that move one report around and finish with it gone, and
+    // another that stays.
+    h.push(&[Put("keep", HOME, JAN)]).await;
+    for i in 0..8 {
+        h.push(&[Put("gone", [HOME, HF][i % 2], [JAN, FEB][i % 2])])
+            .await;
+    }
+    h.push(&[Delete("gone")]).await;
+    h.deliver().await;
+    check(&h, &model(&[("keep", HOME, JAN)]), "caught up").await;
+
+    assert_eq!(h.a.calls("deaths").0, 1, "one call for ten batches");
+    assert_eq!(h.a.calls("by_month").0, 1);
+    // The report that came and went costs the sink nothing.
+    assert_eq!(h.a.calls("deaths").1, 1);
+    assert_eq!(h.engine.outbox_len().await.unwrap(), 0);
+    assert_eq!(h.a.views.lock().unwrap()["deaths"].position, 10);
+}
+
+#[tokio::test]
+async fn the_call_size_is_capped_in_whole_batches() {
+    let mut h = Harness::new_with_rows(&[DEATHS], 3).await;
+    for id in ["a", "b", "c", "d", "e", "f", "g"] {
+        h.push(&[Put(id, HOME, JAN)]).await;
+    }
+    h.deliver().await;
+    // One row per batch, so three batches per call: 3 + 3 + 1.
+    assert_eq!(h.a.calls("deaths"), (3, 7));
+    assert_eq!(h.a.views.lock().unwrap()["deaths"].position, 7);
+    assert_eq!(h.a.rows("deaths").len(), 7);
+
+    // A batch bigger than the cap is still sent whole.
+    let mut h = Harness::new_with_rows(&[DEATHS], 1).await;
+    h.push(&[
+        Put("a", HOME, JAN),
+        Put("b", HOME, JAN),
+        Put("c", HOME, JAN),
+    ])
+    .await;
+    h.deliver().await;
+    assert_eq!(h.a.calls("deaths"), (1, 3));
+}
+
+#[tokio::test]
+async fn changes_that_cancel_out_still_move_the_sink_forward() {
+    let mut h = Harness::new(&[DEATHS]).await;
+    h.push(&[Put("a", HOME, JAN)]).await;
+    h.push(&[Delete("a")]).await;
+    h.deliver().await;
+    assert_eq!(h.a.views.lock().unwrap()["deaths"].position, 2);
+    assert!(h.a.rows("deaths").is_empty());
+    assert_eq!(h.engine.outbox_len().await.unwrap(), 0);
+    // And the next change is not mistaken for a gap that needs a snapshot.
+    h.run(&[Put("b", HF, FEB)]).await;
+    check(&h, &model(&[("b", HF, FEB)]), "after").await;
 }

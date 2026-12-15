@@ -274,9 +274,11 @@ impl Config {
                         })
                     })
                     .collect::<Result<_, String>>()?;
+                let selector =
+                    with_deletions(&f.selector).map_err(|e| format!("feed {}: {e}", f.id))?;
                 Ok(Feed {
                     id: f.id,
-                    selector: f.selector,
+                    selector,
                     fields,
                 })
             })
@@ -306,6 +308,28 @@ impl Config {
     pub fn feed(&self, id: &str) -> Option<&Feed> {
         self.feeds.iter().find(|f| f.id == id)
     }
+}
+
+/// A deleted document keeps only its id, revision and `_deleted` flag, so a
+/// selector on a field of the document never matches it, and the deletion
+/// would never reach us. Accepting `{"_deleted": true}` as well delivers it.
+/// Deletions of documents we never stored change nothing.
+fn with_deletions(body: &str) -> Result<String, String> {
+    let mut body: serde_json::Value =
+        serde_json::from_str(body).map_err(|e| format!("selector is not valid JSON: {e}"))?;
+    let object = body
+        .as_object_mut()
+        .ok_or("selector must be a JSON object")?;
+    let wanted = object
+        .get("selector")
+        .filter(|s| s.is_object())
+        .cloned()
+        .ok_or("selector must have a \"selector\" object")?;
+    object.insert(
+        "selector".into(),
+        json!({ "$or": [wanted, { "_deleted": true }] }),
+    );
+    Ok(body.to_string())
 }
 
 fn column_type(name: &str) -> Result<ColumnType, String> {

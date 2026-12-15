@@ -230,27 +230,6 @@ impl Sink for PostgresSink {
             .map(|k| types[schema.columns.iter().position(|c| &c.name == k).unwrap()])
             .collect();
 
-        // `IS NOT DISTINCT FROM` rather than `=`, so that NULL keys match each other.
-        let matches: Vec<String> = schema
-            .key
-            .iter()
-            .zip(&key_types)
-            .enumerate()
-            .map(|(i, (k, ty))| {
-                format!(
-                    "{} IS NOT DISTINCT FROM {}",
-                    quote_ident(k),
-                    Self::placeholder(i + 1, *ty)
-                )
-            })
-            .collect();
-        let delete = tx
-            .prepare(&format!(
-                "DELETE FROM {table} WHERE {}",
-                matches.join(" AND ")
-            ))
-            .await
-            .map_err(backend)?;
         let names: Vec<String> = schema
             .columns
             .iter()
@@ -270,14 +249,59 @@ impl Sink for PostgresSink {
             .await
             .map_err(backend)?;
 
-        // The statements of each group are sent together without waiting for
-        // each answer. Deletes must finish before the inserts start.
-        let deletes = plan
-            .deletes
-            .iter()
-            .map(|key| params_for(&key_types, key))
-            .collect();
-        run_all(&tx, &delete, deletes).await.map_err(backend)?;
+        // A NULL key must match a NULL, which `=` does not do, and
+        // `IS NOT DISTINCT FROM` would scan the whole table instead of using
+        // the index on the key. So each delete says `IS NULL` for its NULL
+        // columns and `=` for the rest, and keys of the same shape share a
+        // statement.
+        let mut shapes: Vec<(Vec<bool>, Vec<Params>)> = Vec::new();
+        for key in &plan.deletes {
+            let nulls: Vec<bool> = key.iter().map(|v| matches!(v, Value::Null)).collect();
+            let known_types: Vec<ColumnType> = key_types
+                .iter()
+                .zip(&nulls)
+                .filter(|(_, null)| !**null)
+                .map(|(ty, _)| *ty)
+                .collect();
+            let known: Vec<Value> = key
+                .iter()
+                .zip(&nulls)
+                .filter(|(_, null)| !**null)
+                .map(|(v, _)| v.clone())
+                .collect();
+            let params = params_for(&known_types, &known);
+            match shapes.iter_mut().find(|(shape, _)| *shape == nulls) {
+                Some((_, rows)) => rows.push(params),
+                None => shapes.push((nulls, vec![params])),
+            }
+        }
+        for (nulls, rows) in shapes {
+            let mut n = 0;
+            let conditions: Vec<String> = schema
+                .key
+                .iter()
+                .zip(&key_types)
+                .zip(&nulls)
+                .map(|((k, ty), null)| {
+                    if *null {
+                        format!("{} IS NULL", quote_ident(k))
+                    } else {
+                        n += 1;
+                        format!("{} = {}", quote_ident(k), Self::placeholder(n, *ty))
+                    }
+                })
+                .collect();
+            let delete = tx
+                .prepare(&format!(
+                    "DELETE FROM {table} WHERE {}",
+                    conditions.join(" AND ")
+                ))
+                .await
+                .map_err(backend)?;
+            run_all(&tx, &delete, rows).await.map_err(backend)?;
+        }
+        // Deletes finish before the inserts start. The statements of a group
+        // are sent together without waiting for each answer.
         let inserts = plan
             .inserts
             .iter()

@@ -27,6 +27,13 @@ impl SqliteSink {
             .map_err(backend)?
             .connect()
             .map_err(backend)?;
+        // Readers of the file should not block us, nor we them.
+        conn.query("PRAGMA journal_mode = WAL", ())
+            .await
+            .map_err(backend)?;
+        conn.query("PRAGMA busy_timeout = 5000", ())
+            .await
+            .map_err(backend)?;
         conn.execute(
             &format!(
                 "CREATE TABLE IF NOT EXISTS {POSITIONS} \
