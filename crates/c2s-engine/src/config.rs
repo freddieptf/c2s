@@ -1,0 +1,441 @@
+//! The YAML config, checked and turned into definitions the engine uses.
+
+use std::collections::HashSet;
+
+use c2s_core::{Column, ColumnType, ViewSchema};
+use serde::Deserialize;
+use serde_json::json;
+
+#[derive(Clone, Debug)]
+pub struct Config {
+    /// Where the engine keeps its own state.
+    pub state: String,
+    pub feeds: Vec<Feed>,
+    pub sinks: Vec<SinkConfig>,
+    pub views: Vec<View>,
+}
+
+#[derive(Clone, Debug)]
+pub struct Feed {
+    pub id: String,
+    pub selector: String,
+    pub fields: Vec<Field>,
+}
+
+#[derive(Clone, Debug)]
+pub struct Field {
+    pub name: String,
+    pub expr: String,
+    pub ty: ColumnType,
+}
+
+#[derive(Clone, Debug)]
+pub struct SinkConfig {
+    pub id: String,
+    pub kind: SinkKind,
+}
+
+#[derive(Clone, Debug)]
+pub enum SinkKind {
+    Sqlite {
+        path: String,
+    },
+    /// The connection string is read from the environment variable `url_env`.
+    Postgres {
+        url_env: String,
+        schema: String,
+    },
+}
+
+#[derive(Clone, Debug)]
+pub struct View {
+    pub name: String,
+    pub feed: String,
+    /// The sinks that receive the view.
+    pub sinks: Vec<String>,
+    pub kind: ViewKind,
+}
+
+#[derive(Clone, Debug)]
+pub enum ViewKind {
+    /// One row per document.
+    Copy {
+        columns: Vec<String>,
+        key: Vec<String>,
+    },
+    Aggregate {
+        group_by: Vec<GroupKey>,
+        aggregates: Vec<Aggregate>,
+    },
+}
+
+#[derive(Clone, Debug)]
+pub struct GroupKey {
+    pub name: String,
+    pub expr: String,
+    pub ty: ColumnType,
+}
+
+#[derive(Clone, Debug)]
+pub struct Aggregate {
+    pub name: String,
+    pub function: Function,
+    pub filter: Option<String>,
+    pub ty: ColumnType,
+}
+
+#[derive(Clone, Debug)]
+pub enum Function {
+    Count(String),
+    Sum(String),
+}
+
+impl Feed {
+    pub fn field(&self, name: &str) -> Option<&Field> {
+        self.fields.iter().find(|f| f.name == name)
+    }
+
+    /// Changes whenever the stored rows would have to change.
+    pub fn definition(&self) -> String {
+        let fields: Vec<_> = self
+            .fields
+            .iter()
+            .map(|f| json!([f.name, f.expr, format!("{:?}", f.ty)]))
+            .collect();
+        json!({ "fields": fields }).to_string()
+    }
+}
+
+impl View {
+    /// The columns the view has, in order, with its key.
+    pub fn schema(&self, feed: &Feed) -> ViewSchema {
+        let (columns, key) = match &self.kind {
+            ViewKind::Copy { columns, key } => (
+                columns
+                    .iter()
+                    .map(|name| Column {
+                        name: name.clone(),
+                        ty: feed.field(name).map_or(ColumnType::Text, |f| f.ty),
+                    })
+                    .collect(),
+                key.clone(),
+            ),
+            ViewKind::Aggregate {
+                group_by,
+                aggregates,
+            } => {
+                let keys = group_by.iter().map(|g| Column {
+                    name: g.name.clone(),
+                    ty: g.ty,
+                });
+                let totals = aggregates.iter().map(|a| Column {
+                    name: a.name.clone(),
+                    ty: a.ty,
+                });
+                (
+                    keys.chain(totals).collect(),
+                    group_by.iter().map(|g| g.name.clone()).collect(),
+                )
+            }
+        };
+        ViewSchema {
+            name: self.name.clone(),
+            columns,
+            key,
+        }
+    }
+
+    /// Changes whenever the view's rows would have to change.
+    pub fn definition(&self, feed: &Feed) -> String {
+        let kind = match &self.kind {
+            ViewKind::Copy { columns, key } => json!({ "columns": columns, "key": key }),
+            ViewKind::Aggregate {
+                group_by,
+                aggregates,
+            } => json!({
+                "group_by": group_by
+                    .iter()
+                    .map(|g| json!([g.name, g.expr, format!("{:?}", g.ty)]))
+                    .collect::<Vec<_>>(),
+                "aggregates": aggregates
+                    .iter()
+                    .map(|a| {
+                        let (function, expr) = match &a.function {
+                            Function::Count(e) => ("count", e),
+                            Function::Sum(e) => ("sum", e),
+                        };
+                        json!([a.name, function, expr, a.filter, format!("{:?}", a.ty)])
+                    })
+                    .collect::<Vec<_>>(),
+            }),
+        };
+        json!({ "feed": feed.definition(), "kind": kind }).to_string()
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawConfig {
+    #[serde(default = "default_state")]
+    state: String,
+    feeds: Vec<RawFeed>,
+    #[serde(default)]
+    sinks: Vec<RawSink>,
+    views: Vec<RawView>,
+}
+
+fn default_state() -> String {
+    "c2s-state.sqlite".into()
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawFeed {
+    id: String,
+    selector: String,
+    fields: Vec<RawField>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawField {
+    name: String,
+    expr: String,
+    r#type: String,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawSink {
+    id: String,
+    r#type: String,
+    path: Option<String>,
+    url_env: Option<String>,
+    schema: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawView {
+    name: String,
+    from: String,
+    sinks: Option<Vec<String>>,
+    // copy views
+    key: Option<Vec<String>>,
+    fields: Option<Vec<String>>,
+    // aggregate views
+    group_by: Option<Vec<RawGroupKey>>,
+    aggregates: Option<Vec<RawAggregate>>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawGroupKey {
+    name: String,
+    expr: String,
+    r#type: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawAggregate {
+    name: String,
+    count: Option<String>,
+    sum: Option<String>,
+    #[serde(rename = "where")]
+    filter: Option<String>,
+    r#type: Option<String>,
+}
+
+impl Config {
+    pub fn parse(yaml: &str) -> Result<Config, String> {
+        let raw: RawConfig = serde_yml::from_str(yaml).map_err(|e| e.to_string())?;
+        identifiers("feed", raw.feeds.iter().map(|f| &f.id))?;
+        identifiers("sink", raw.sinks.iter().map(|s| &s.id))?;
+        identifiers("view", raw.views.iter().map(|v| &v.name))?;
+
+        let feeds = raw
+            .feeds
+            .into_iter()
+            .map(|f| {
+                identifiers(
+                    &format!("field of {}", f.id),
+                    f.fields.iter().map(|x| &x.name),
+                )?;
+                let fields = f
+                    .fields
+                    .into_iter()
+                    .map(|x| {
+                        let ty = column_type(&x.r#type)?;
+                        Ok(Field {
+                            name: x.name,
+                            expr: x.expr,
+                            ty,
+                        })
+                    })
+                    .collect::<Result<_, String>>()?;
+                Ok(Feed {
+                    id: f.id,
+                    selector: f.selector,
+                    fields,
+                })
+            })
+            .collect::<Result<Vec<_>, String>>()?;
+        let sinks = raw
+            .sinks
+            .into_iter()
+            .map(sink)
+            .collect::<Result<Vec<_>, String>>()?;
+        let sink_ids: Vec<&str> = sinks.iter().map(|s| s.id.as_str()).collect();
+        let views = raw
+            .views
+            .into_iter()
+            .map(|v| {
+                let name = v.name.clone();
+                view(v, &feeds, &sink_ids).map_err(|e| format!("view {name}: {e}"))
+            })
+            .collect::<Result<_, _>>()?;
+        Ok(Config {
+            state: raw.state,
+            feeds,
+            sinks,
+            views,
+        })
+    }
+
+    pub fn feed(&self, id: &str) -> Option<&Feed> {
+        self.feeds.iter().find(|f| f.id == id)
+    }
+}
+
+fn column_type(name: &str) -> Result<ColumnType, String> {
+    ColumnType::parse(name).ok_or_else(|| {
+        format!("unknown type {name:?}, expected text, integer, real, boolean or timestamp")
+    })
+}
+
+fn sink(raw: RawSink) -> Result<SinkConfig, String> {
+    let fail = |m: &str| Err(format!("sink {}: {m}", raw.id));
+    let kind = match raw.r#type.as_str() {
+        "sqlite" => match (&raw.path, &raw.url_env, &raw.schema) {
+            (Some(path), None, None) => SinkKind::Sqlite { path: path.clone() },
+            _ => return fail("a sqlite sink takes only `path`"),
+        },
+        "postgres" => match (&raw.path, &raw.url_env) {
+            (None, Some(url_env)) => SinkKind::Postgres {
+                url_env: url_env.clone(),
+                schema: raw.schema.clone().unwrap_or_else(|| "public".into()),
+            },
+            _ => return fail("a postgres sink takes `url_env` and optionally `schema`"),
+        },
+        other => {
+            return fail(&format!(
+                "unknown type {other:?}, expected sqlite or postgres"
+            ))
+        }
+    };
+    Ok(SinkConfig { id: raw.id, kind })
+}
+
+fn view(raw: RawView, feeds: &[Feed], sinks: &[&str]) -> Result<View, String> {
+    let feed = feeds
+        .iter()
+        .find(|f| f.id == raw.from)
+        .ok_or("`from` is not a known feed")?;
+    let targets = match raw.sinks {
+        Some(ids) => {
+            if let Some(unknown) = ids.iter().find(|id| !sinks.contains(&id.as_str())) {
+                return Err(format!("unknown sink {unknown}"));
+            }
+            ids
+        }
+        None => sinks.iter().map(|s| s.to_string()).collect(),
+    };
+
+    let kind = match (raw.group_by, raw.aggregates) {
+        (None, None) => {
+            let known: Vec<String> = feed.fields.iter().map(|f| f.name.clone()).collect();
+            let columns = raw.fields.unwrap_or_else(|| known.clone());
+            if let Some(unknown) = columns.iter().find(|c| !known.contains(c)) {
+                return Err(format!("unknown field {unknown}"));
+            }
+            identifiers("column", columns.iter())?;
+            let key = raw.key.unwrap_or_default();
+            if key.is_empty() || key.iter().any(|k| !columns.contains(k)) {
+                return Err("`key` must name one or more of the view's columns".into());
+            }
+            ViewKind::Copy { columns, key }
+        }
+        (Some(group_by), Some(aggregates)) => {
+            if raw.key.is_some() || raw.fields.is_some() {
+                return Err("`key` and `fields` do not apply to aggregate views".into());
+            }
+            if group_by.is_empty() || aggregates.is_empty() {
+                return Err("`group_by` and `aggregates` must not be empty".into());
+            }
+            let names = group_by.iter().map(|g| &g.name);
+            identifiers("column", names.chain(aggregates.iter().map(|a| &a.name)))?;
+            let group_by = group_by
+                .into_iter()
+                .map(|g| {
+                    let ty = g
+                        .r#type
+                        .as_deref()
+                        .map_or(Ok(ColumnType::Text), column_type)?;
+                    Ok(GroupKey {
+                        name: g.name,
+                        expr: g.expr,
+                        ty,
+                    })
+                })
+                .collect::<Result<_, String>>()?;
+            let aggregates = aggregates
+                .into_iter()
+                .map(|a| {
+                    let (function, default) = match (a.count, a.sum) {
+                        (Some(e), None) => (Function::Count(e), ColumnType::Integer),
+                        (None, Some(e)) => (Function::Sum(e), ColumnType::Real),
+                        _ => return Err(format!("{} needs one of `count` or `sum`", a.name)),
+                    };
+                    let ty = a.r#type.as_deref().map_or(Ok(default), column_type)?;
+                    if !matches!(ty, ColumnType::Integer | ColumnType::Real) {
+                        return Err(format!("{} must be integer or real", a.name));
+                    }
+                    Ok(Aggregate {
+                        name: a.name,
+                        function,
+                        filter: a.filter,
+                        ty,
+                    })
+                })
+                .collect::<Result<_, String>>()?;
+            ViewKind::Aggregate {
+                group_by,
+                aggregates,
+            }
+        }
+        _ => return Err("`group_by` and `aggregates` go together".into()),
+    };
+    Ok(View {
+        name: raw.name,
+        feed: raw.from,
+        sinks: targets,
+        kind,
+    })
+}
+
+/// Names are spliced into SQL, and a leading `_` is reserved for the engine.
+fn identifiers<'a>(what: &str, names: impl Iterator<Item = &'a String>) -> Result<(), String> {
+    let mut seen = HashSet::new();
+    for name in names {
+        let valid = name.starts_with(|c: char| c.is_ascii_alphabetic())
+            && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_');
+        if !valid {
+            return Err(format!("invalid {what} name {name:?}"));
+        }
+        if !seen.insert(name.to_ascii_lowercase()) {
+            return Err(format!("duplicate {what} name {name:?}"));
+        }
+    }
+    Ok(())
+}

@@ -300,13 +300,13 @@ dependencies = [
 name = "c2s"
 version = "0.1.0"
 dependencies = [
- "c2s-engine-sqlite",
- "c2s-sink",
- "c2s-stream",
+ "c2s-core",
+ "c2s-engine",
+ "c2s-sink-postgres",
+ "c2s-sink-sqlite",
+ "c2s-source",
  "env_logger",
  "log",
- "reqwest",
- "serde_yml",
  "tokio",
 ]
 
@@ -319,29 +319,18 @@ dependencies = [
 ]
 
 [[package]]
-name = "c2s-engine-sqlite"
+name = "c2s-engine"
 version = "0.1.0"
 dependencies = [
  "async-trait",
- "c2s-sink",
- "chrono",
+ "c2s-core",
+ "c2s-sink-sqlite",
  "libsql",
  "log",
- "reqwest",
  "serde",
  "serde_json",
  "serde_yml",
  "tokio",
-]
-
-[[package]]
-name = "c2s-sink"
-version = "0.1.0"
-dependencies = [
- "async-trait",
- "libsql",
- "serde",
- "serde_json",
 ]
 
 [[package]]
@@ -374,20 +363,6 @@ dependencies = [
  "c2s-core",
  "log",
  "percent-encoding",
- "reqwest",
- "serde",
- "serde_json",
- "tokio",
-]
-
-[[package]]
-name = "c2s-stream"
-version = "0.1.0"
-dependencies = [
- "async-trait",
- "c2s-sink",
- "env_logger",
- "log",
  "reqwest",
  "serde",
  "serde_json",

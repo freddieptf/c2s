@@ -45,6 +45,20 @@ pub enum ColumnType {
     Timestamp,
 }
 
+impl ColumnType {
+    /// Reads the type names used in config files, ignoring case.
+    pub fn parse(name: &str) -> Option<Self> {
+        match name.to_ascii_lowercase().as_str() {
+            "text" => Some(Self::Text),
+            "integer" => Some(Self::Integer),
+            "real" => Some(Self::Real),
+            "boolean" => Some(Self::Boolean),
+            "timestamp" => Some(Self::Timestamp),
+            _ => None,
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct Column {
     pub name: String,
@@ -377,6 +391,13 @@ mod tests {
         ] {
             assert!(coerce(T::Timestamp, &Text(bad.into())).is_err(), "{bad}");
         }
+    }
+
+    #[test]
+    fn type_names_are_read() {
+        assert_eq!(ColumnType::parse("TIMESTAMP"), Some(T::Timestamp));
+        assert_eq!(ColumnType::parse("text"), Some(T::Text));
+        assert_eq!(ColumnType::parse("varchar"), None);
     }
 
     #[test]

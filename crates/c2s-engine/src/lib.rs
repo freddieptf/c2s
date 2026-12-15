@@ -1,0 +1,810 @@
+//! Keeps views up to date from a stream of document changes, and hands the
+//! changed rows to output sinks.
+//!
+//! The engine stores one small row per document (the feed's fields, not the
+//! document). For each batch it treats a changed document's old row as weight
+//! -1 and its new row as weight +1, adds those weights to every view, and
+//! records which output rows changed in an outbox. Sinks read the outbox at
+//! their own pace. Everything for a batch commits in one transaction.
+
+pub mod config;
+
+use std::fmt;
+use std::sync::Arc;
+use std::time::Duration;
+
+use c2s_core::{quote_ident, Batch, Change, ColumnType, Sink, SinkError, Value, ViewSchema};
+use config::{Aggregate, Config, Feed, Function, View, ViewKind};
+use libsql::{params, Builder, Connection};
+use tokio::sync::{watch, Mutex};
+use tokio::task::JoinHandle;
+
+#[derive(Debug)]
+pub enum EngineError {
+    /// The config does not match the state built from an earlier one.
+    Changed(String),
+    /// A document did not fit what a field or view expects.
+    Data(String),
+    /// The engine's own database failed.
+    Sql(String),
+    Sink(SinkError),
+}
+
+impl fmt::Display for EngineError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            EngineError::Changed(m) | EngineError::Data(m) | EngineError::Sql(m) => f.write_str(m),
+            EngineError::Sink(e) => write!(f, "sink: {e}"),
+        }
+    }
+}
+
+impl std::error::Error for EngineError {}
+
+impl From<libsql::Error> for EngineError {
+    fn from(e: libsql::Error) -> Self {
+        EngineError::Sql(e.to_string())
+    }
+}
+
+impl From<SinkError> for EngineError {
+    fn from(e: SinkError) -> Self {
+        EngineError::Sink(e)
+    }
+}
+
+pub struct Engine {
+    conn: Connection,
+    config: Config,
+    /// The connection is shared, and a transaction on it would also catch the
+    /// statements of anyone else using it. Every use takes this lock first.
+    lock: Mutex<()>,
+    /// The number of the latest batch, for waking the sink workers.
+    notify: watch::Sender<u64>,
+    /// Pause after a failed delivery, doubling up to the second value.
+    retry: (Duration, Duration),
+}
+
+fn sqlite_type(ty: ColumnType) -> &'static str {
+    match ty {
+        ColumnType::Text | ColumnType::Timestamp => "TEXT",
+        ColumnType::Integer | ColumnType::Boolean => "INTEGER",
+        ColumnType::Real => "REAL",
+    }
+}
+
+fn feed_table(feed: &str) -> String {
+    quote_ident(&format!("feed_{feed}"))
+}
+
+fn view_table(view: &str) -> String {
+    quote_ident(&format!("v_{view}"))
+}
+
+fn names(columns: &[&str]) -> String {
+    columns
+        .iter()
+        .map(|c| quote_ident(c))
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
+impl Engine {
+    pub async fn open(config: Config) -> Result<Engine, EngineError> {
+        let conn = Builder::new_local(&config.state).build().await?.connect()?;
+        conn.execute_batch(
+            "CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+             CREATE TABLE IF NOT EXISTS outbox (
+                 view TEXT NOT NULL, batch INTEGER NOT NULL, op INTEGER NOT NULL, row TEXT NOT NULL);
+             CREATE INDEX IF NOT EXISTS outbox_view ON outbox (view, batch);
+             CREATE TABLE IF NOT EXISTS acks (
+                 sink TEXT NOT NULL, view TEXT NOT NULL, batch INTEGER NOT NULL,
+                 PRIMARY KEY (sink, view));
+             CREATE TABLE IF NOT EXISTS pruned (view TEXT PRIMARY KEY, upto INTEGER NOT NULL);",
+        )
+        .await?;
+        let engine = Engine {
+            conn,
+            config,
+            lock: Mutex::new(()),
+            notify: watch::channel(0).0,
+            retry: (Duration::from_secs(1), Duration::from_secs(60)),
+        };
+        engine.set_up().await?;
+        let batch = engine.batch().await?;
+        engine.notify.send_replace(batch);
+        Ok(engine)
+    }
+
+    pub fn with_retry(mut self, initial: Duration, max: Duration) -> Self {
+        self.retry = (initial, max);
+        self
+    }
+
+    pub fn config(&self) -> &Config {
+        &self.config
+    }
+
+    async fn meta(&self, key: &str) -> Result<Option<String>, EngineError> {
+        let mut rows = self
+            .conn
+            .query("SELECT value FROM meta WHERE key = ?1", params![key])
+            .await?;
+        match rows.next().await? {
+            Some(row) => Ok(Some(row.get(0)?)),
+            None => Ok(None),
+        }
+    }
+
+    async fn set_meta(&self, key: &str, value: &str) -> Result<(), EngineError> {
+        self.conn
+            .execute(
+                "INSERT INTO meta (key, value) VALUES (?1, ?2)
+                 ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value",
+                params![key, value],
+            )
+            .await?;
+        Ok(())
+    }
+
+    /// Creates the tables for feeds and views, and refuses a config that no
+    /// longer matches what is stored.
+    async fn set_up(&self) -> Result<(), EngineError> {
+        let _guard = self.lock.lock().await;
+        let current: u64 = self
+            .meta("batch")
+            .await?
+            .map_or(0, |b| b.parse().unwrap_or(0));
+
+        for feed in &self.config.feeds {
+            let key = format!("def:feed:{}", feed.id);
+            let definition = feed.definition();
+            match self.meta(&key).await? {
+                Some(stored) if stored != definition => {
+                    return Err(EngineError::Changed(format!(
+                        "feed {} was changed since its state was built. Restore the old config, \\
+                         or delete {} and each sink's tables to start over",
+                        feed.id, self.config.state
+                    )))
+                }
+                Some(_) => {}
+                None => {
+                    let fields: Vec<String> = feed
+                        .fields
+                        .iter()
+                        .map(|f| format!("{} {}", quote_ident(&f.name), sqlite_type(f.ty)))
+                        .collect();
+                    self.conn
+                        .execute(
+                            &format!(
+                                "CREATE TABLE IF NOT EXISTS {} (_id TEXT PRIMARY KEY, {})",
+                                feed_table(&feed.id),
+                                fields.join(", ")
+                            ),
+                            (),
+                        )
+                        .await?;
+                    self.set_meta(&key, &definition).await?;
+                }
+            }
+        }
+
+        for view in &self.config.views {
+            let feed = self.config.feed(&view.feed).expect("checked when parsing");
+            let key = format!("def:view:{}", view.name);
+            let definition = view.definition(feed);
+            match self.meta(&key).await? {
+                Some(stored) if stored != definition => {
+                    return Err(EngineError::Changed(format!(
+                        "view {} was changed since its table was built. Restore the old config, \\
+                         or rename the view to add it as a new one",
+                        view.name
+                    )))
+                }
+                Some(_) => {}
+                None => {
+                    // A view added later is filled from the rows already stored,
+                    // and its sinks start from a snapshot.
+                    let tx = self.conn.transaction().await?;
+                    create_view_table(&tx, view, feed).await?;
+                    if current > 0 {
+                        tx.execute(
+                            &format!(
+                                "CREATE TEMP TABLE _changes AS SELECT 1 AS _weight, _id, {} FROM {}",
+                                names(&feed.fields.iter().map(|f| f.name.as_str()).collect::<Vec<_>>()),
+                                feed_table(&feed.id)
+                            ),
+                            (),
+                        )
+                        .await?;
+                        apply_view(&tx, view, feed, None).await?;
+                        tx.execute("DROP TABLE _changes", ()).await?;
+                    }
+                    tx.execute(
+                        "INSERT OR REPLACE INTO pruned (view, upto) VALUES (?1, ?2)",
+                        params![view.name.clone(), current as i64],
+                    )
+                    .await?;
+                    tx.execute(
+                        "INSERT INTO meta (key, value) VALUES (?1, ?2)",
+                        params![key, definition],
+                    )
+                    .await?;
+                    tx.commit().await?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// The source position to resume a feed from.
+    pub async fn seq(&self, feed: &str) -> Result<Option<String>, EngineError> {
+        let _guard = self.lock.lock().await;
+        self.meta(&format!("seq:{feed}")).await
+    }
+
+    /// The number of the latest batch applied.
+    pub async fn batch(&self) -> Result<u64, EngineError> {
+        let _guard = self.lock.lock().await;
+        Ok(self
+            .meta("batch")
+            .await?
+            .map_or(0, |b| b.parse().unwrap_or(0)))
+    }
+
+    /// Applies one batch of changes from a feed to the stored rows and every
+    /// view, in a single transaction. Returns the number of the batch.
+    pub async fn apply_batch(&self, feed_id: &str, batch: &Batch) -> Result<u64, EngineError> {
+        let feed = self
+            .config
+            .feed(feed_id)
+            .ok_or_else(|| EngineError::Data(format!("unknown feed {feed_id}")))?;
+        let guard = self.lock.lock().await;
+        let current: u64 = self
+            .meta("batch")
+            .await?
+            .map_or(0, |b| b.parse().unwrap_or(0));
+        if batch.changes.is_empty() {
+            self.set_meta(&format!("seq:{feed_id}"), &batch.seq).await?;
+            return Ok(current);
+        }
+        let number = current + 1;
+
+        // Dropping the transaction on any error below rolls everything back.
+        let tx = self.conn.transaction().await?;
+        let fields: Vec<&str> = feed.fields.iter().map(|f| f.name.as_str()).collect();
+        let columns = names(&fields);
+
+        tx.execute(
+            "CREATE TEMP TABLE _docs (_id TEXT PRIMARY KEY, _deleted INTEGER NOT NULL, doc TEXT NOT NULL)",
+            (),
+        )
+        .await?;
+        let insert = tx
+            .prepare("INSERT OR REPLACE INTO _docs (_id, _deleted, doc) VALUES (?1, ?2, ?3)")
+            .await?;
+        // A later change to the same document replaces an earlier one.
+        for change in &batch.changes {
+            insert
+                .execute(params![
+                    change.id.clone(),
+                    change.deleted as i64,
+                    change.doc.to_string()
+                ])
+                .await?;
+            insert.reset();
+        }
+
+        // The new rows have the same column types as the stored ones, so that
+        // an unchanged value compares equal to what was stored.
+        let typed: Vec<String> = feed
+            .fields
+            .iter()
+            .map(|f| format!("{} {}", quote_ident(&f.name), sqlite_type(f.ty)))
+            .collect();
+        let exprs: Vec<String> = feed
+            .fields
+            .iter()
+            .map(|f| format!("({})", f.expr))
+            .collect();
+        let table = feed_table(feed_id);
+        for statement in [
+            format!("CREATE TEMP TABLE _new (_id TEXT, {})", typed.join(", ")),
+            format!(
+                "INSERT INTO _new (_id, {columns}) SELECT _id, {} FROM _docs WHERE _deleted = 0",
+                exprs.join(", ")
+            ),
+            format!(
+                "CREATE TEMP TABLE _changes AS
+                 SELECT -1 AS _weight, _id, {columns} FROM {table} WHERE _id IN (SELECT _id FROM _docs)
+                 UNION ALL
+                 SELECT 1, _id, {columns} FROM _new"
+            ),
+            format!("DELETE FROM {table} WHERE _id IN (SELECT _id FROM _docs)"),
+            format!("INSERT INTO {table} (_id, {columns}) SELECT _id, {columns} FROM _new"),
+        ] {
+            tx.execute(&statement, ()).await.map_err(|e| {
+                EngineError::Data(format!("feed {feed_id}: {e} (in: {statement})"))
+            })?;
+        }
+
+        for view in self.config.views.iter().filter(|v| v.feed == feed_id) {
+            apply_view(&tx, view, feed, Some(number)).await?;
+        }
+        for temp in ["_docs", "_new", "_changes"] {
+            tx.execute(&format!("DROP TABLE {temp}"), ()).await?;
+        }
+        for (key, value) in [
+            (format!("seq:{feed_id}"), batch.seq.clone()),
+            ("batch".to_string(), number.to_string()),
+        ] {
+            tx.execute(
+                "INSERT INTO meta (key, value) VALUES (?1, ?2)
+                 ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value",
+                params![key, value],
+            )
+            .await?;
+        }
+        tx.commit().await?;
+        drop(guard);
+        self.notify.send_replace(number);
+        Ok(number)
+    }
+
+    /// Every row of a view as the engine holds it.
+    pub async fn view_rows(&self, view: &str) -> Result<Vec<Vec<Value>>, EngineError> {
+        let _guard = self.lock.lock().await;
+        let view = self.view(view)?;
+        let schema = view.schema(self.config.feed(&view.feed).expect("checked when parsing"));
+        self.rows_of(view, &schema).await
+    }
+
+    fn view(&self, name: &str) -> Result<&View, EngineError> {
+        self.config
+            .views
+            .iter()
+            .find(|v| v.name == name)
+            .ok_or_else(|| EngineError::Data(format!("unknown view {name}")))
+    }
+
+    async fn rows_of(
+        &self,
+        view: &View,
+        schema: &ViewSchema,
+    ) -> Result<Vec<Vec<Value>>, EngineError> {
+        let columns: Vec<&str> = schema.columns.iter().map(|c| c.name.as_str()).collect();
+        let mut rows = self
+            .conn
+            .query(
+                &format!(
+                    "SELECT json_array({}) FROM {}",
+                    names(&columns),
+                    view_table(&view.name)
+                ),
+                (),
+            )
+            .await?;
+        let mut out = Vec::new();
+        while let Some(row) = rows.next().await? {
+            out.push(decode_row(&row.get::<String>(0)?)?);
+        }
+        Ok(out)
+    }
+
+    // ---- delivery to sinks ----
+
+    fn sink_views(&self, sink: &str) -> Vec<(&View, ViewSchema)> {
+        self.config
+            .views
+            .iter()
+            .filter(|v| v.sinks.iter().any(|s| s == sink))
+            .map(|v| {
+                let feed = self.config.feed(&v.feed).expect("checked when parsing");
+                (v, v.schema(feed))
+            })
+            .collect()
+    }
+
+    /// Creates the tables a sink needs for its views.
+    pub async fn prepare_sink(&self, sink_id: &str, sink: &dyn Sink) -> Result<(), EngineError> {
+        for (_, schema) in self.sink_views(sink_id) {
+            sink.prepare(&schema).await?;
+        }
+        Ok(())
+    }
+
+    /// Sends a sink everything it is missing. Returns whether it sent anything.
+    pub async fn deliver(&self, sink_id: &str, sink: &dyn Sink) -> Result<bool, EngineError> {
+        let mut sent = false;
+        for (view, schema) in self.sink_views(sink_id) {
+            // The sink's own record is the truth about what it holds.
+            let mut position = sink.position(&view.name).await?;
+
+            if position < self.pruned(&view.name).await? {
+                // The changes it needs are gone, so it gets the whole view.
+                let (batch, rows) = self.snapshot(view, &schema).await?;
+                if batch > 0 {
+                    sink.apply(&schema, batch, &rows).await?;
+                    self.ack(sink_id, &view.name, batch).await?;
+                    position = batch;
+                    sent = true;
+                }
+            }
+            while let Some((batch, changes)) = self.next_outbox(&view.name, position).await? {
+                sink.apply(&schema, batch, &changes).await?;
+                self.ack(sink_id, &view.name, batch).await?;
+                position = batch;
+                sent = true;
+            }
+        }
+        Ok(sent)
+    }
+
+    async fn pruned(&self, view: &str) -> Result<u64, EngineError> {
+        let _guard = self.lock.lock().await;
+        let mut rows = self
+            .conn
+            .query("SELECT upto FROM pruned WHERE view = ?1", params![view])
+            .await?;
+        Ok(match rows.next().await? {
+            Some(row) => row.get::<i64>(0)? as u64,
+            None => 0,
+        })
+    }
+
+    async fn snapshot(
+        &self,
+        view: &View,
+        schema: &ViewSchema,
+    ) -> Result<(u64, Vec<Change>), EngineError> {
+        let _guard = self.lock.lock().await;
+        let batch = self
+            .meta("batch")
+            .await?
+            .map_or(0, |b| b.parse().unwrap_or(0));
+        let rows = self.rows_of(view, schema).await?;
+        Ok((batch, rows.into_iter().map(Change::Insert).collect()))
+    }
+
+    /// The oldest batch of a view's outbox after `position`, as changes.
+    async fn next_outbox(
+        &self,
+        view: &str,
+        position: u64,
+    ) -> Result<Option<(u64, Vec<Change>)>, EngineError> {
+        let _guard = self.lock.lock().await;
+        let mut rows = self
+            .conn
+            .query(
+                "SELECT batch, op, row FROM outbox WHERE view = ?1
+                 AND batch = (SELECT MIN(batch) FROM outbox WHERE view = ?1 AND batch > ?2)",
+                params![view, position as i64],
+            )
+            .await?;
+        let mut batch = 0;
+        let mut changes = Vec::new();
+        while let Some(row) = rows.next().await? {
+            batch = row.get::<i64>(0)? as u64;
+            let values = decode_row(&row.get::<String>(2)?)?;
+            changes.push(match row.get::<i64>(1)? {
+                -1 => Change::Delete(values),
+                _ => Change::Insert(values),
+            });
+        }
+        Ok((batch > 0).then_some((batch, changes)))
+    }
+
+    /// Records that a sink has a view up to `batch`, and drops outbox rows
+    /// that every sink of the view has.
+    async fn ack(&self, sink: &str, view: &str, batch: u64) -> Result<(), EngineError> {
+        let _guard = self.lock.lock().await;
+        self.conn
+            .execute(
+                "INSERT INTO acks (sink, view, batch) VALUES (?1, ?2, ?3)
+                 ON CONFLICT (sink, view) DO UPDATE SET batch = EXCLUDED.batch",
+                params![sink, view, batch as i64],
+            )
+            .await?;
+        let mut lowest = u64::MAX;
+        for sink in &self.view(view)?.sinks {
+            let mut rows = self
+                .conn
+                .query(
+                    "SELECT batch FROM acks WHERE sink = ?1 AND view = ?2",
+                    params![sink.clone(), view],
+                )
+                .await?;
+            let acked = match rows.next().await? {
+                Some(row) => row.get::<i64>(0)? as u64,
+                None => 0,
+            };
+            lowest = lowest.min(acked);
+        }
+        if lowest == u64::MAX {
+            return Ok(());
+        }
+        self.conn
+            .execute(
+                "DELETE FROM outbox WHERE view = ?1 AND batch <= ?2",
+                params![view, lowest as i64],
+            )
+            .await?;
+        self.conn
+            .execute(
+                "INSERT INTO pruned (view, upto) VALUES (?1, ?2)
+                 ON CONFLICT (view) DO UPDATE SET upto = MAX(upto, EXCLUDED.upto)",
+                params![view, lowest as i64],
+            )
+            .await?;
+        Ok(())
+    }
+
+    /// How many rows wait in the outbox, for diagnosis and tests.
+    pub async fn outbox_len(&self) -> Result<u64, EngineError> {
+        let _guard = self.lock.lock().await;
+        let mut rows = self.conn.query("SELECT COUNT(*) FROM outbox", ()).await?;
+        Ok(rows
+            .next()
+            .await?
+            .map_or(0, |r| r.get::<i64>(0).unwrap_or(0) as u64))
+    }
+
+    /// Delivers to a sink in the background, whenever a batch is applied.
+    /// Failures are retried with a growing pause.
+    pub fn spawn_delivery(
+        self: &Arc<Self>,
+        sink_id: String,
+        sink: Arc<dyn Sink>,
+    ) -> JoinHandle<()> {
+        let engine = self.clone();
+        let mut batches = self.notify.subscribe();
+        tokio::spawn(async move {
+            let (initial, max) = engine.retry;
+            let mut pause = initial;
+            while let Err(error) = engine.prepare_sink(&sink_id, &*sink).await {
+                log::error!("sink {sink_id}: cannot prepare, retrying in {pause:?}: {error}");
+                tokio::time::sleep(pause).await;
+                pause = (pause * 2).min(max);
+            }
+            pause = initial;
+            loop {
+                // Mark the current batch as seen before looking for work, so
+                // that a batch applied meanwhile wakes the wait below.
+                batches.borrow_and_update();
+                match engine.deliver(&sink_id, &*sink).await {
+                    Ok(_) => {
+                        pause = initial;
+                        if batches.changed().await.is_err() {
+                            return;
+                        }
+                    }
+                    Err(error) => {
+                        log::warn!(
+                            "sink {sink_id}: delivery failed, retrying in {pause:?}: {error}"
+                        );
+                        tokio::time::sleep(pause).await;
+                        pause = (pause * 2).min(max);
+                    }
+                }
+            }
+        })
+    }
+}
+
+fn decode_row(text: &str) -> Result<Vec<Value>, EngineError> {
+    let bad = || EngineError::Data(format!("bad row {text}"));
+    let json: serde_json::Value = serde_json::from_str(text).map_err(|_| bad())?;
+    json.as_array()
+        .ok_or_else(bad)?
+        .iter()
+        .map(|v| match v {
+            serde_json::Value::Null => Ok(Value::Null),
+            serde_json::Value::Bool(b) => Ok(Value::Boolean(*b)),
+            serde_json::Value::Number(n) => Ok(n
+                .as_i64()
+                .map(Value::Integer)
+                .unwrap_or_else(|| Value::Real(n.as_f64().unwrap_or(f64::NAN)))),
+            serde_json::Value::String(s) => Ok(Value::Text(s.clone())),
+            _ => Err(bad()),
+        })
+        .collect()
+}
+
+async fn create_view_table(conn: &Connection, view: &View, feed: &Feed) -> Result<(), EngineError> {
+    let schema = view.schema(feed);
+    let mut columns: Vec<String> = schema
+        .columns
+        .iter()
+        .map(|c| {
+            let not_null = match view.kind {
+                ViewKind::Copy { .. } if schema.key.contains(&c.name) => " NOT NULL",
+                _ => "",
+            };
+            format!("{} {}{}", quote_ident(&c.name), sqlite_type(c.ty), not_null)
+        })
+        .collect();
+    if let ViewKind::Aggregate { .. } = view.kind {
+        columns.push("_rows INTEGER NOT NULL".into());
+    }
+    let table = view_table(&view.name);
+    let key: Vec<&str> = schema.key.iter().map(String::as_str).collect();
+    // A unique index, not a primary key, because group keys may be NULL.
+    conn.execute(
+        &format!(
+            "CREATE TABLE IF NOT EXISTS {table} ({})",
+            columns.join(", ")
+        ),
+        (),
+    )
+    .await?;
+    conn.execute(
+        &format!(
+            "CREATE UNIQUE INDEX IF NOT EXISTS {} ON {table} ({})",
+            quote_ident(&format!("v_{}__key", view.name)),
+            names(&key)
+        ),
+        (),
+    )
+    .await?;
+    Ok(())
+}
+
+/// Folds `_changes` (weight -1 for old rows, +1 for new ones) into a view,
+/// and records the output rows that changed. `batch` is `None` when filling a
+/// new view, which has no outbox: its sinks start from a snapshot.
+async fn apply_view(
+    conn: &Connection,
+    view: &View,
+    feed: &Feed,
+    batch: Option<u64>,
+) -> Result<(), EngineError> {
+    let schema = view.schema(feed);
+    let table = view_table(&view.name);
+    let columns: Vec<&str> = schema.columns.iter().map(|c| c.name.as_str()).collect();
+    let all = names(&columns);
+
+    let (deleted, inserted) = match &view.kind {
+        ViewKind::Copy { key, .. } => {
+            let key = names(&key.iter().map(String::as_str).collect::<Vec<_>>());
+            for statement in [
+                format!(
+                    "CREATE TEMP TABLE _vold AS SELECT {all} FROM _changes WHERE _weight < 0
+                     EXCEPT SELECT {all} FROM _changes WHERE _weight > 0"
+                ),
+                format!(
+                    "CREATE TEMP TABLE _vnew AS SELECT {all} FROM _changes WHERE _weight > 0
+                     EXCEPT SELECT {all} FROM _changes WHERE _weight < 0"
+                ),
+                format!("DELETE FROM {table} WHERE ({key}) IN (SELECT {key} FROM _vold)"),
+                format!("INSERT INTO {table} ({all}) SELECT {all} FROM _vnew"),
+            ] {
+                run(conn, view, &statement).await?;
+            }
+            ("_vold".to_string(), "_vnew".to_string())
+        }
+        ViewKind::Aggregate {
+            group_by,
+            aggregates,
+        } => {
+            let mut selects: Vec<String> = group_by
+                .iter()
+                .map(|g| format!("({}) AS {}", g.expr, quote_ident(&g.name)))
+                .collect();
+            selects.extend(aggregates.iter().map(aggregate_delta));
+            selects.push("SUM(_weight) AS _rows".into());
+            let positions: Vec<String> = (1..=group_by.len()).map(|i| i.to_string()).collect();
+
+            // `IS` rather than `=`, so that NULL group keys match each other.
+            let same = |left: &str| -> String {
+                group_by
+                    .iter()
+                    .map(|g| format!("{left}.{0} IS d.{0}", quote_ident(&g.name)))
+                    .collect::<Vec<_>>()
+                    .join(" AND ")
+            };
+            let totals: Vec<String> = aggregates
+                .iter()
+                .map(|a| quote_ident(&a.name))
+                .chain(["_rows".to_string()])
+                .collect();
+            let adds: Vec<String> = totals
+                .iter()
+                .map(|c| format!("{c} = {table}.{c} + d.{c}"))
+                .collect();
+            let with_rows = format!("{all}, _rows");
+            let qualified = columns
+                .iter()
+                .map(|c| format!("v.{}", quote_ident(c)))
+                .collect::<Vec<_>>()
+                .join(", ");
+
+            for statement in [
+                format!(
+                    "CREATE TEMP TABLE _delta AS SELECT {} FROM _changes GROUP BY {}",
+                    selects.join(", "),
+                    positions.join(", ")
+                ),
+                format!(
+                    "CREATE TEMP TABLE _vold AS SELECT {qualified} FROM _delta d JOIN {table} v ON {}",
+                    same("v")
+                ),
+                format!("UPDATE {table} SET {} FROM _delta d WHERE {}", adds.join(", "), same(&table)),
+                format!(
+                    "INSERT INTO {table} ({with_rows}) SELECT {with_rows} FROM _delta d
+                     WHERE NOT EXISTS (SELECT 1 FROM {table} v WHERE {})",
+                    same("v")
+                ),
+                format!(
+                    "DELETE FROM {table} WHERE rowid IN
+                     (SELECT v.rowid FROM _delta d JOIN {table} v ON {} AND v._rows = 0)",
+                    same("v")
+                ),
+                format!(
+                    "CREATE TEMP TABLE _vnew AS SELECT {qualified} FROM _delta d JOIN {table} v ON {}",
+                    same("v")
+                ),
+                "DROP TABLE _delta".to_string(),
+            ] {
+                run(conn, view, &statement).await?;
+            }
+            (
+                "(SELECT * FROM _vold EXCEPT SELECT * FROM _vnew)".to_string(),
+                "(SELECT * FROM _vnew EXCEPT SELECT * FROM _vold)".to_string(),
+            )
+        }
+    };
+
+    match batch {
+        Some(number) if !view.sinks.is_empty() => {
+            for (op, source) in [(-1, &deleted), (1, &inserted)] {
+                conn.execute(
+                    &format!(
+                        "INSERT INTO outbox (view, batch, op, row)
+                         SELECT ?1, ?2, ?3, json_array({all}) FROM {source}"
+                    ),
+                    params![view.name.clone(), number as i64, op],
+                )
+                .await?;
+            }
+        }
+        Some(number) => {
+            // Nobody receives this view, so there is nothing to keep.
+            conn.execute(
+                "INSERT INTO pruned (view, upto) VALUES (?1, ?2)
+                 ON CONFLICT (view) DO UPDATE SET upto = EXCLUDED.upto",
+                params![view.name.clone(), number as i64],
+            )
+            .await?;
+        }
+        None => {}
+    }
+    conn.execute("DROP TABLE _vold", ()).await?;
+    conn.execute("DROP TABLE _vnew", ()).await?;
+    Ok(())
+}
+
+async fn run(conn: &Connection, view: &View, statement: &str) -> Result<(), EngineError> {
+    conn.execute(statement, ())
+        .await
+        .map_err(|e| EngineError::Data(format!("view {}: {e} (in: {statement})", view.name)))?;
+    Ok(())
+}
+
+/// The change an aggregate gets from `_changes`: counts and sums of weights.
+fn aggregate_delta(aggregate: &Aggregate) -> String {
+    let filter = aggregate.filter.as_deref().unwrap_or("TRUE");
+    let (value, filter) = match &aggregate.function {
+        Function::Count(expr) => (
+            "_weight".to_string(),
+            format!("({expr}) IS NOT NULL AND ({filter})"),
+        ),
+        Function::Sum(expr) => (format!("_weight * ({expr})"), filter.to_string()),
+    };
+    format!(
+        "COALESCE(SUM({value}) FILTER (WHERE {filter}), 0) AS {}",
+        quote_ident(&aggregate.name)
+    )
+}
+
+#[cfg(test)]
+mod tests;

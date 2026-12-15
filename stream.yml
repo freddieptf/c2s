@@ -1,4 +1,14 @@
-id: based
+state: c2s-state.sqlite
+
+sinks:
+  - id: local
+    type: sqlite
+    path: out.sqlite
+  # - id: warehouse
+  #   type: postgres
+  #   url_env: PG_URL
+  #   schema: c2s
+
 feeds:
   - id: death_report
     selector: |

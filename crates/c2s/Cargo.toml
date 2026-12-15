@@ -4,12 +4,12 @@ version.workspace = true
 edition.workspace = true
 
 [dependencies]
-c2s-sink = { path = "../c2s-sink" }
-c2s-engine-sqlite = { path = "../c2s-engine-sqlite" }
-c2s-stream = { path = "../c2s-stream" }
+c2s-core = { path = "../c2s-core" }
+c2s-engine = { path = "../c2s-engine" }
+c2s-source = { path = "../c2s-source" }
+c2s-sink-sqlite = { path = "../c2s-sink-sqlite" }
+c2s-sink-postgres = { path = "../c2s-sink-postgres" }
 
 env_logger = { workspace = true }
 log = { workspace = true }
 tokio = { workspace = true }
-serde_yml = { workspace = true }
-reqwest = { workspace = true }

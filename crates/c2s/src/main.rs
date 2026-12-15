@@ -1,154 +1,91 @@
-use std::{
-    cmp::{max, min},
-    env, fs,
-    io::{Error, ErrorKind},
-    sync::{
-        atomic::{AtomicU64, Ordering},
-        Arc,
-    },
-    time::Duration,
-};
+use std::{env, fs, process::ExitCode, sync::Arc};
 
-use c2s_sink::{config::Config, Remote, Sequence, Sink, View};
-use c2s_engine_sqlite::{DbError, Sqlite};
-use c2s_stream::{ChangesFeed, Client};
+use c2s_core::Sink;
+use c2s_engine::config::{Config, SinkKind};
+use c2s_engine::Engine;
+use c2s_sink_postgres::PostgresSink;
+use c2s_sink_sqlite::SqliteSink;
+use c2s_source::CouchSource;
 use env_logger::Env;
 use log::{error, info};
 
-struct Log {
-    id: String,
-    sequence: Sequence,
-    feed: ChangesFeed,
-    sink: Arc<Box<dyn Sink<Error = DbError>>>,
-}
-
-impl Log {
-    fn new(
-        id: String,
-        sequence: Sequence,
-        feed: ChangesFeed,
-        sink: Arc<Box<dyn Sink<Error = DbError>>>,
-        handlers: Vec<Handler>,
-    ) -> Self {
-        for handler in handlers {
-            let barrier = sequence.clone();
-            let sink = sink.clone();
-            tokio::task::spawn(async move { handler.run(barrier.clone(), sink.clone()).await });
-        }
-        return Self {
-            id,
-            sequence,
-            feed,
-            sink,
-        };
-    }
-
-    async fn run(&mut self) -> std::io::Result<()> {
-        info!("log init: {}", self.id);
-        loop {
-            match self.feed.poll_changes().await {
-                Ok(changes) => {
-                    info!("commit {} changes", changes.changes.len());
-                    let seq = self.sequence.load(Ordering::Relaxed) + 1;
-                    self.sink
-                        .log_change(&self.id, seq, &self.feed.id, changes)
-                        .await
-                        .map_err(|e| Error::new(ErrorKind::Other, e.to_string()))?;
-                    self.sequence.store(seq, Ordering::Relaxed);
-                    info!("commited!");
-                }
-                Err(err) => {
-                    error!("failed to get changes {:?}", err);
-                }
-            }
+async fn open_sink(kind: &SinkKind) -> Result<Arc<dyn Sink>, String> {
+    match kind {
+        SinkKind::Sqlite { path } => Ok(Arc::new(
+            SqliteSink::open(path).await.map_err(|e| e.to_string())?,
+        )),
+        SinkKind::Postgres { url_env, schema } => {
+            let url = env::var(url_env).map_err(|_| format!("{url_env} is not set"))?;
+            Ok(Arc::new(
+                PostgresSink::connect(&url, schema)
+                    .await
+                    .map_err(|e| e.to_string())?,
+            ))
         }
     }
 }
 
-struct Handler {
-    feed_id: String,
-    view: View,
-    sequence: Sequence,
-}
+async fn run() -> Result<(), String> {
+    let path = env::args().nth(1).unwrap_or_else(|| "stream.yml".into());
+    let text = fs::read_to_string(&path).map_err(|e| format!("cannot read {path}: {e}"))?;
+    let config = Config::parse(&text).map_err(|e| format!("{path}: {e}"))?;
+    let conn = env::var("CONN_STR").map_err(|_| "CONN_STR is not set".to_string())?;
 
-impl Handler {
-    async fn run(&self, barrier: Sequence, state: Arc<Box<dyn Sink<Error = DbError>>>) {
-        let name = &self.view.name;
-        let mut backoff = 0;
-        loop {
-            tokio::time::sleep(Duration::from_secs(backoff)).await;
-            if self.sequence.load(Ordering::Relaxed) < barrier.load(Ordering::Relaxed) {
-                info!("{name}: catching up");
-                let seq = self.sequence.load(Ordering::Relaxed) + 1;
-                if let Err(err) = state.apply_changes(seq, &self.feed_id, &self.view).await {
-                    error!("{name}: failed to apply changes: {err}...backing off");
-                    backoff = min(max(backoff, 1) * 2, 60);
-                    continue;
-                }
-                self.sequence.store(seq, Ordering::Relaxed);
-                backoff = 0;
-                info!("{name}: caught up!");
-            }
-        }
-    }
-}
-
-#[tokio::main(flavor = "current_thread")]
-async fn main() -> Result<(), Box<dyn std::error::Error>> {
-    let env = Env::default().filter_or("LOG_LEVEL", "trace");
-    env_logger::init_from_env(env);
-
-    let config: Config = serde_yml::from_str(&fs::read_to_string("./stream.yml")?)?;
-    let views = config.views()?;
-
-    let conn_str = match env::var("CONN_STR") {
-        Ok(str) => str,
-        Err(err) => {
-            panic!("{}", err);
-        }
-    };
-
-    let client: Arc<Box<dyn Remote<Error = reqwest::Error>>> =
-        Arc::new(Box::new(Client::new(conn_str.to_string())));
-
-    let sink: Arc<Box<dyn Sink<Error = DbError>>> = Arc::new(Box::new(
-        Sqlite::new("db.sqlite", client.clone()).await.unwrap(),
-    ));
-
-    let log_sequence = Sequence::new(AtomicU64::from(
-        sink.get_sequence(&config.id).await?.parse::<u64>()?,
-    ));
-
-    // Only one feed is polled so far.
-    let [feed_config] = config.feeds.as_slice() else {
-        return Err("exactly one feed is supported".into());
-    };
-    let feed = ChangesFeed::new(
-        feed_config.id.clone(),
-        client.clone(),
-        Some(feed_config.selector.clone()),
-        Some(sink.get_sequence(&feed_config.id).await?),
+    let engine = Arc::new(
+        Engine::open(config.clone())
+            .await
+            .map_err(|e| e.to_string())?,
     );
 
-    let mut handlers = vec![];
-    for (feed_id, view) in views {
-        sink.create_view(&view).await?;
-        let applied = sink.applied_batch(&view.name).await?;
-        handlers.push(Handler {
-            feed_id,
-            view,
-            sequence: Sequence::new(AtomicU64::from(applied)),
-        });
+    for sink in &config.sinks {
+        let opened = open_sink(&sink.kind)
+            .await
+            .map_err(|e| format!("sink {}: {e}", sink.id))?;
+        engine.spawn_delivery(sink.id.clone(), opened);
     }
 
-    let mut log = Log::new(
-        config.id.clone(),
-        log_sequence,
-        feed,
-        sink.clone(),
-        handlers,
-    );
-    log.run().await?;
+    let mut feeds = Vec::new();
+    for feed in &config.feeds {
+        let since = engine
+            .seq(&feed.id)
+            .await
+            .map_err(|e| e.to_string())?
+            .unwrap_or_else(|| "0".into());
+        let source = CouchSource::new(&conn, &feed.selector)
+            .map_err(|e| format!("feed {}: {e}", feed.id))?;
+        let (mut batches, _task) = source.spawn(since.clone(), 2);
+        info!("feed {} starts at {since}", feed.id);
+        let engine = engine.clone();
+        let id = feed.id.clone();
+        feeds.push(tokio::spawn(async move {
+            while let Some(batch) = batches.recv().await {
+                let count = batch.changes.len();
+                // A batch that cannot be applied is not skipped: stopping is
+                // safer than losing changes.
+                let number = engine
+                    .apply_batch(&id, &batch)
+                    .await
+                    .map_err(|e| format!("feed {id}: {e}"))?;
+                info!("feed {id}: applied {count} changes as batch {number}");
+            }
+            Err(format!("feed {id}: the source stopped"))
+        }));
+    }
 
-    Ok(())
+    for feed in feeds {
+        feed.await.map_err(|e| e.to_string())??;
+    }
+    Ok::<(), String>(())
+}
+
+#[tokio::main]
+async fn main() -> ExitCode {
+    env_logger::Builder::from_env(Env::default().default_filter_or("info")).init();
+    match run().await {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(e) => {
+            error!("{e}");
+            ExitCode::FAILURE
+        }
+    }
 }
