@@ -1,0 +1,12 @@
+[package]
+name = "c2s-sink-postgres"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+c2s-core = { path = "../c2s-core" }
+async-trait = { workspace = true }
+futures = { workspace = true }
+log = { workspace = true }
+tokio = { workspace = true }
+tokio-postgres = { workspace = true }

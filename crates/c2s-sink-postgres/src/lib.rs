@@ -1,0 +1,392 @@
+//! Writes views into Postgres tables.
+//!
+//! Timestamps are `timestamp` (without time zone), matching the contract in
+//! `c2s-core`. The connection is not encrypted yet, so use it on a trusted
+//! network or through a tunnel.
+
+use std::str::FromStr;
+
+use async_trait::async_trait;
+use c2s_core::{plan, quote_ident, Change, ColumnType, Sink, SinkError, Value, ViewSchema};
+use futures::future::try_join_all;
+use tokio::sync::Mutex;
+use tokio_postgres::{types::ToSql, Client, NoTls};
+
+const POSITIONS: &str = "_c2s_positions";
+/// Serialises table creation, which Postgres does not make safe to run in parallel.
+const SETUP_LOCK: i64 = 0x6332_7371;
+
+pub struct PostgresSink {
+    client: Mutex<Client>,
+    schema: String,
+}
+
+fn backend(error: tokio_postgres::Error) -> SinkError {
+    // The database's own message, not the generic "db error", is the useful part.
+    match error.as_db_error() {
+        Some(db) => SinkError::Backend(format!("{}: {}", db.code().code(), db.message())),
+        None => SinkError::Backend(error.to_string()),
+    }
+}
+
+impl PostgresSink {
+    /// `url` is a connection string such as `postgres://user:pass@host/db`.
+    /// Tables go in `schema`, which is created if needed.
+    pub async fn connect(url: &str, schema: &str) -> Result<Self, SinkError> {
+        let config = tokio_postgres::Config::from_str(url)
+            .map_err(|e| SinkError::Backend(format!("bad connection string: {e}")))?;
+        let (client, connection) = config.connect(NoTls).await.map_err(backend)?;
+        tokio::spawn(async move {
+            if let Err(error) = connection.await {
+                log::error!("postgres connection lost: {error}");
+            }
+        });
+        let sink = Self {
+            client: Mutex::new(client),
+            schema: schema.to_string(),
+        };
+        let setup = format!(
+            "BEGIN; SELECT pg_advisory_xact_lock({SETUP_LOCK});
+             CREATE SCHEMA IF NOT EXISTS {schema};
+             CREATE TABLE IF NOT EXISTS {positions} (view TEXT PRIMARY KEY, batch BIGINT NOT NULL);
+             COMMIT;",
+            schema = quote_ident(schema),
+            positions = sink.positions(),
+        );
+        sink.client
+            .lock()
+            .await
+            .batch_execute(&setup)
+            .await
+            .map_err(backend)?;
+        Ok(sink)
+    }
+
+    fn positions(&self) -> String {
+        format!("{}.{}", quote_ident(&self.schema), quote_ident(POSITIONS))
+    }
+
+    fn table(&self, view: &str) -> String {
+        format!("{}.{}", quote_ident(&self.schema), quote_ident(view))
+    }
+
+    fn sql_type(ty: ColumnType) -> &'static str {
+        match ty {
+            ColumnType::Text => "text",
+            ColumnType::Integer => "bigint",
+            ColumnType::Real => "double precision",
+            ColumnType::Boolean => "boolean",
+            ColumnType::Timestamp => "timestamp without time zone",
+        }
+    }
+
+    /// `$n` with the cast that tells Postgres what type the parameter has.
+    fn placeholder(n: usize, ty: ColumnType) -> String {
+        match ty {
+            ColumnType::Text => format!("${n}::text"),
+            ColumnType::Integer => format!("${n}::bigint"),
+            ColumnType::Real => format!("${n}::float8"),
+            ColumnType::Boolean => format!("${n}::boolean"),
+            ColumnType::Timestamp => format!("CAST(${n}::text AS timestamp)"),
+        }
+    }
+
+    /// Rows were already converted to their column's type by `c2s_core::plan`.
+    fn param(value: &Value) -> Box<dyn ToSql + Sync + Send> {
+        match value {
+            Value::Null => Box::new(None::<String>),
+            Value::Text(s) => Box::new(s.clone()),
+            Value::Integer(i) => Box::new(*i),
+            Value::Real(f) => Box::new(*f),
+            Value::Boolean(b) => Box::new(*b),
+        }
+    }
+}
+
+type Params = Vec<Box<dyn ToSql + Sync + Send>>;
+
+/// Runs one statement for every row of parameters, sending them all before
+/// waiting for the answers.
+async fn run_all(
+    tx: &tokio_postgres::Transaction<'_>,
+    statement: &tokio_postgres::Statement,
+    rows: Vec<Params>,
+) -> Result<(), tokio_postgres::Error> {
+    try_join_all(rows.iter().map(|params| async move {
+        let refs: Vec<&(dyn ToSql + Sync)> =
+            params.iter().map(|p| &**p as &(dyn ToSql + Sync)).collect();
+        tx.execute(statement, &refs).await
+    }))
+    .await?;
+    Ok(())
+}
+
+/// A NULL has no type of its own; Postgres wants the type its column has.
+fn params_for(types: &[ColumnType], values: &[Value]) -> Params {
+    types
+        .iter()
+        .zip(values)
+        .map(|(ty, value)| match (value, ty) {
+            (Value::Null, ColumnType::Integer) => Box::new(None::<i64>) as _,
+            (Value::Null, ColumnType::Real) => Box::new(None::<f64>) as _,
+            (Value::Null, ColumnType::Boolean) => Box::new(None::<bool>) as _,
+            _ => PostgresSink::param(value),
+        })
+        .collect()
+}
+
+#[async_trait]
+impl Sink for PostgresSink {
+    async fn prepare(&self, schema: &ViewSchema) -> Result<(), SinkError> {
+        schema.validate()?;
+        let columns: Vec<String> = schema
+            .columns
+            .iter()
+            .map(|c| format!("{} {}", quote_ident(&c.name), Self::sql_type(c.ty)))
+            .collect();
+        let keys: Vec<String> = schema.key.iter().map(|k| quote_ident(k)).collect();
+        let table = self.table(&schema.name);
+        // A unique index, not a primary key, because key values may be NULL.
+        let create = format!(
+            "BEGIN; SELECT pg_advisory_xact_lock({SETUP_LOCK});
+             CREATE TABLE IF NOT EXISTS {table} ({});
+             CREATE UNIQUE INDEX IF NOT EXISTS {} ON {table} ({});
+             COMMIT;",
+            columns.join(", "),
+            quote_ident(&format!("{}__key", schema.name)),
+            keys.join(", "),
+        );
+        let client = self.client.lock().await;
+        client.batch_execute(&create).await.map_err(backend)?;
+
+        let rows = client
+            .query(
+                "SELECT column_name::text, data_type::text FROM information_schema.columns
+                 WHERE table_schema = $1 AND table_name = $2 ORDER BY ordinal_position",
+                &[&self.schema, &schema.name],
+            )
+            .await
+            .map_err(backend)?;
+        let existing: Vec<(String, String)> = rows.iter().map(|r| (r.get(0), r.get(1))).collect();
+        let expected: Vec<(String, String)> = schema
+            .columns
+            .iter()
+            .map(|c| (c.name.clone(), Self::sql_type(c.ty).to_string()))
+            .collect();
+        if existing != expected {
+            return Err(SinkError::Layout(format!(
+                "table {} exists with different columns than the view",
+                schema.name
+            )));
+        }
+        Ok(())
+    }
+
+    async fn position(&self, view: &str) -> Result<u64, SinkError> {
+        let client = self.client.lock().await;
+        let row = client
+            .query_opt(
+                &format!("SELECT batch FROM {} WHERE view = $1", self.positions()),
+                &[&view],
+            )
+            .await
+            .map_err(backend)?;
+        Ok(row.map_or(0, |r| r.get::<_, i64>(0) as u64))
+    }
+
+    async fn apply(
+        &self,
+        schema: &ViewSchema,
+        batch: u64,
+        changes: &[Change],
+    ) -> Result<(), SinkError> {
+        schema.validate()?;
+        let plan = plan(schema, changes)?;
+        let mut client = self.client.lock().await;
+        // Dropping the transaction on any error below rolls everything back.
+        let tx = client.transaction().await.map_err(backend)?;
+
+        // Locking the row also stops a second writer applying the same batch.
+        let applied = tx
+            .query_opt(
+                &format!(
+                    "SELECT batch FROM {} WHERE view = $1 FOR UPDATE",
+                    self.positions()
+                ),
+                &[&schema.name],
+            )
+            .await
+            .map_err(backend)?
+            .map_or(0, |r| r.get::<_, i64>(0) as u64);
+        if batch <= applied {
+            return Ok(());
+        }
+
+        let table = self.table(&schema.name);
+        let types: Vec<ColumnType> = schema.columns.iter().map(|c| c.ty).collect();
+        let key_types: Vec<ColumnType> = schema
+            .key
+            .iter()
+            .map(|k| types[schema.columns.iter().position(|c| &c.name == k).unwrap()])
+            .collect();
+
+        // `IS NOT DISTINCT FROM` rather than `=`, so that NULL keys match each other.
+        let matches: Vec<String> = schema
+            .key
+            .iter()
+            .zip(&key_types)
+            .enumerate()
+            .map(|(i, (k, ty))| {
+                format!(
+                    "{} IS NOT DISTINCT FROM {}",
+                    quote_ident(k),
+                    Self::placeholder(i + 1, *ty)
+                )
+            })
+            .collect();
+        let delete = tx
+            .prepare(&format!(
+                "DELETE FROM {table} WHERE {}",
+                matches.join(" AND ")
+            ))
+            .await
+            .map_err(backend)?;
+        let names: Vec<String> = schema
+            .columns
+            .iter()
+            .map(|c| quote_ident(&c.name))
+            .collect();
+        let values: Vec<String> = types
+            .iter()
+            .enumerate()
+            .map(|(i, ty)| Self::placeholder(i + 1, *ty))
+            .collect();
+        let insert = tx
+            .prepare(&format!(
+                "INSERT INTO {table} ({}) VALUES ({})",
+                names.join(", "),
+                values.join(", ")
+            ))
+            .await
+            .map_err(backend)?;
+
+        // The statements of each group are sent together without waiting for
+        // each answer. Deletes must finish before the inserts start.
+        let deletes = plan
+            .deletes
+            .iter()
+            .map(|key| params_for(&key_types, key))
+            .collect();
+        run_all(&tx, &delete, deletes).await.map_err(backend)?;
+        let inserts = plan
+            .inserts
+            .iter()
+            .map(|row| params_for(&types, row))
+            .collect();
+        run_all(&tx, &insert, inserts).await.map_err(backend)?;
+
+        tx.execute(
+            &format!(
+                "INSERT INTO {} (view, batch) VALUES ($1, $2)
+                 ON CONFLICT (view) DO UPDATE SET batch = EXCLUDED.batch",
+                self.positions()
+            ),
+            &[&schema.name, &(batch as i64)],
+        )
+        .await
+        .map_err(backend)?;
+        tx.commit().await.map_err(backend)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use c2s_core::contract::Inspect;
+
+    /// Set `PG_TEST_URL` (for example `postgres://postgres:test@127.0.0.1:55432/postgres`)
+    /// to run these. They are skipped without it.
+    async fn sink() -> Option<PostgresSink> {
+        let url = std::env::var("PG_TEST_URL").ok()?;
+        Some(PostgresSink::connect(&url, "c2s_test").await.unwrap())
+    }
+
+    #[async_trait]
+    impl Inspect for PostgresSink {
+        async fn rows(&self, schema: &ViewSchema) -> Vec<Vec<Value>> {
+            let select: Vec<String> = schema
+                .columns
+                .iter()
+                .map(|c| match c.ty {
+                    ColumnType::Timestamp => format!("{}::text", quote_ident(&c.name)),
+                    _ => quote_ident(&c.name),
+                })
+                .collect();
+            let client = self.client.lock().await;
+            let rows = client
+                .query(
+                    &format!(
+                        "SELECT {} FROM {}",
+                        select.join(", "),
+                        self.table(&schema.name)
+                    ),
+                    &[],
+                )
+                .await
+                .unwrap();
+            rows.iter()
+                .map(|row| {
+                    schema
+                        .columns
+                        .iter()
+                        .enumerate()
+                        .map(|(i, c)| match c.ty {
+                            ColumnType::Text | ColumnType::Timestamp => row
+                                .get::<_, Option<String>>(i)
+                                .map_or(Value::Null, Value::Text),
+                            ColumnType::Integer => row
+                                .get::<_, Option<i64>>(i)
+                                .map_or(Value::Null, Value::Integer),
+                            ColumnType::Real => row
+                                .get::<_, Option<f64>>(i)
+                                .map_or(Value::Null, Value::Real),
+                            ColumnType::Boolean => row
+                                .get::<_, Option<bool>>(i)
+                                .map_or(Value::Null, Value::Boolean),
+                        })
+                        .collect()
+                })
+                .collect()
+        }
+    }
+
+    c2s_core::sink_contract_tests!(sink);
+
+    /// A restarted process finds the position Postgres kept.
+    #[tokio::test]
+    async fn position_survives_reconnecting() {
+        let Some(first) = sink().await else { return };
+        let view = format!("reconnect_{}", std::process::id());
+        let schema = ViewSchema {
+            name: view.clone(),
+            columns: vec![c2s_core::Column {
+                name: "id".into(),
+                ty: ColumnType::Text,
+            }],
+            key: vec!["id".into()],
+        };
+        first.prepare(&schema).await.unwrap();
+        let batch = first.position(&view).await.unwrap() + 1;
+        first
+            .apply(
+                &schema,
+                batch,
+                &[Change::Insert(vec![Value::Text("a".into())])],
+            )
+            .await
+            .unwrap();
+        drop(first);
+        let second = sink().await.unwrap();
+        assert_eq!(second.position(&view).await.unwrap(), batch);
+    }
+}

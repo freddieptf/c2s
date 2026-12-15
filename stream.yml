@@ -1,0 +1,43 @@
+id: based
+feeds:
+  - id: death_report
+    selector: |
+      {
+        "selector": {
+          "form": "death_report"
+        }
+      }
+    fields:
+      - name: id
+        expr: doc->>'_id'
+        type: TEXT
+      - name: patient_id 
+        expr: doc->'fields'->>'patient_id'
+        type: TEXT
+      - name: date_of_death
+        expr: doc->'fields'->'group_death'->>'date_of_death' 
+        type: TIMESTAMP
+      - name: place_of_death
+        expr: doc->'fields'->'group_death'->>'place_of_death' 
+        type: TEXT
+      - name: death_type
+        expr: doc->'fields'->>'death_type'
+        type: TEXT
+
+views:
+  - name: death_report
+    from: death_report
+    key: [id]
+
+  - name: death_report_aggr
+    from: death_report
+    group_by:
+      - name: date_of_death
+        expr: strftime('%Y-%m', date_of_death)
+    aggregates:
+      - name: home_deaths
+        count: patient_id
+        where: place_of_death = 'home'
+      - name: hf_deaths
+        count: patient_id
+        where: place_of_death = 'health_facility'

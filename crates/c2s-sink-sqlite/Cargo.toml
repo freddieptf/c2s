@@ -1,0 +1,10 @@
+[package]
+name = "c2s-sink-sqlite"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+c2s-core = { path = "../c2s-core" }
+async-trait = { workspace = true }
+libsql = { workspace = true }
+tokio = { workspace = true }
