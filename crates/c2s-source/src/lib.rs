@@ -1,0 +1,270 @@
+//! Reads changes, with their documents, from a CouchDB `_changes` feed.
+
+use std::fmt;
+use std::time::{Duration, Instant};
+
+use c2s_core::{Batch, DocChange};
+use log::{error, warn};
+use percent_encoding::percent_decode_str;
+use reqwest::{Client, Url};
+use serde::Deserialize;
+use serde_json::Value;
+use tokio::sync::mpsc;
+use tokio::task::JoinHandle;
+
+#[derive(Debug)]
+pub enum SourceError {
+    /// The request did not get an answer.
+    Http(String),
+    /// CouchDB answered with an error.
+    Status { code: u16, detail: String },
+    /// The answer was not a changes feed.
+    Decode(String),
+}
+
+impl fmt::Display for SourceError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            SourceError::Http(m) => write!(f, "request failed: {m}"),
+            SourceError::Status { code, detail } => write!(f, "couchdb answered {code}: {detail}"),
+            SourceError::Decode(m) => write!(f, "unexpected answer: {m}"),
+        }
+    }
+}
+
+impl std::error::Error for SourceError {}
+
+#[derive(Clone, Debug)]
+pub struct Timing {
+    /// How long CouchDB holds a request open waiting for changes.
+    pub longpoll: Duration,
+    /// Shortest time between requests that found nothing.
+    pub idle_gap: Duration,
+    /// Pause after a failed request; doubles on each failure up to `retry_max`.
+    pub retry_initial: Duration,
+    pub retry_max: Duration,
+}
+
+impl Default for Timing {
+    fn default() -> Self {
+        Self {
+            longpoll: Duration::from_secs(30),
+            idle_gap: Duration::from_secs(1),
+            retry_initial: Duration::from_secs(1),
+            retry_max: Duration::from_secs(60),
+        }
+    }
+}
+
+pub struct CouchSource {
+    http: Client,
+    url: Url,
+    /// Kept out of the URL so that it never shows up in errors or logs.
+    credentials: Option<(String, String)>,
+    selector: String,
+    limit: u32,
+    timing: Timing,
+}
+
+impl CouchSource {
+    /// `conn_str` is the database URL, such as `https://user:pass@host:5984/medic`.
+    /// `selector` is the JSON body of the `_selector` filter.
+    pub fn new(conn_str: &str, selector: &str) -> Result<Self, SourceError> {
+        let mut url = Url::parse(conn_str)
+            .map_err(|e| SourceError::Http(format!("bad connection string: {e}")))?;
+        let credentials = match url.username() {
+            "" => None,
+            user => {
+                let decode = |s: &str| percent_decode_str(s).decode_utf8_lossy().into_owned();
+                Some((decode(user), decode(url.password().unwrap_or(""))))
+            }
+        };
+        let _ = url.set_username("");
+        let _ = url.set_password(None);
+        url.path_segments_mut()
+            .map_err(|_| SourceError::Http("connection string needs a database path".into()))?
+            .pop_if_empty()
+            .push("_changes");
+        Ok(Self {
+            http: Client::new(),
+            url,
+            credentials,
+            selector: selector.to_string(),
+            limit: 256,
+            timing: Timing::default(),
+        })
+    }
+
+    /// The most changes returned by one request.
+    pub fn limit(mut self, limit: u32) -> Self {
+        self.limit = limit;
+        self
+    }
+
+    pub fn timing(mut self, timing: Timing) -> Self {
+        self.timing = timing;
+        self
+    }
+
+    /// Waits for changes after `since`. Returns an empty batch, with the
+    /// position to continue from, if none arrive before the timeout.
+    pub async fn changes(&self, since: &str) -> Result<Batch, SourceError> {
+        let mut url = self.url.clone();
+        url.query_pairs_mut()
+            .append_pair("filter", "_selector")
+            .append_pair("include_docs", "true")
+            .append_pair("feed", "longpoll")
+            .append_pair("timeout", &self.timing.longpoll.as_millis().to_string())
+            .append_pair("limit", &self.limit.to_string())
+            .append_pair("since", since);
+
+        let mut request = self
+            .http
+            .post(url)
+            .header(reqwest::header::CONTENT_TYPE, "application/json")
+            .timeout(self.timing.longpoll + Duration::from_secs(30))
+            .body(self.selector.clone());
+        if let Some((user, password)) = &self.credentials {
+            request = request.basic_auth(user, Some(password));
+        }
+
+        let response = request
+            .send()
+            .await
+            .map_err(|e| SourceError::Http(e.without_url().to_string()))?;
+        let status = response.status();
+        let body = response
+            .bytes()
+            .await
+            .map_err(|e| SourceError::Http(e.without_url().to_string()))?;
+        if !status.is_success() {
+            return Err(SourceError::Status {
+                code: status.as_u16(),
+                detail: error_detail(&body),
+            });
+        }
+        parse(&body)
+    }
+
+    /// Reads changes in the background, up to `ahead` batches before the
+    /// consumer takes them, starting after `since`. Failed requests are retried
+    /// forever. The task ends when the receiver is dropped.
+    pub fn spawn(self, since: String, ahead: usize) -> (mpsc::Receiver<Batch>, JoinHandle<()>) {
+        let (sender, receiver) = mpsc::channel(ahead.max(1));
+        let task = tokio::spawn(async move {
+            let mut since = since;
+            let mut backoff = self.timing.retry_initial;
+            while !sender.is_closed() {
+                let started = Instant::now();
+                match self.changes(&since).await {
+                    Ok(batch) => {
+                        backoff = self.timing.retry_initial;
+                        since = batch.seq.clone();
+                        if batch.changes.is_empty() {
+                            // A server that ignores the timeout must not be hammered.
+                            let spent = started.elapsed();
+                            if spent < self.timing.idle_gap {
+                                tokio::time::sleep(self.timing.idle_gap - spent).await;
+                            }
+                        } else if sender.send(batch).await.is_err() {
+                            return;
+                        }
+                    }
+                    Err(err) => {
+                        warn!("changes request failed, retrying in {backoff:?}: {err}");
+                        tokio::time::sleep(backoff).await;
+                        backoff = (backoff * 2).min(self.timing.retry_max);
+                    }
+                }
+            }
+            error!("changes reader stopped: nobody is listening");
+        });
+        (receiver, task)
+    }
+}
+
+/// CouchDB errors look like `{"error": "unauthorized", "reason": "..."}`.
+fn error_detail(body: &[u8]) -> String {
+    #[derive(Deserialize)]
+    struct Couch {
+        error: Option<String>,
+        reason: Option<String>,
+    }
+    if let Ok(Couch {
+        error: Some(error),
+        reason,
+    }) = serde_json::from_slice(body)
+    {
+        return match reason {
+            Some(reason) => format!("{error}: {reason}"),
+            None => error,
+        };
+    }
+    let text = String::from_utf8_lossy(body);
+    text.chars().take(200).collect()
+}
+
+/// CouchDB 2 and later use strings for sequences; older versions use numbers.
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum Seq {
+    Text(String),
+    Number(i64),
+}
+
+#[derive(Deserialize)]
+struct Feed {
+    last_seq: Seq,
+    results: Vec<Row>,
+}
+
+#[derive(Deserialize)]
+struct Row {
+    id: String,
+    #[serde(default)]
+    changes: Vec<Rev>,
+    #[serde(default)]
+    deleted: bool,
+    doc: Option<Value>,
+}
+
+#[derive(Deserialize)]
+struct Rev {
+    rev: String,
+}
+
+fn parse(body: &[u8]) -> Result<Batch, SourceError> {
+    let decode = |m: String| SourceError::Decode(m);
+    let feed: Feed = serde_json::from_slice(body).map_err(|e| decode(e.to_string()))?;
+    let changes = feed
+        .results
+        .into_iter()
+        .map(|row| {
+            let doc = row
+                .doc
+                .filter(Value::is_object)
+                .ok_or_else(|| decode(format!("change {} has no document", row.id)))?;
+            // The document may be newer than the change that announced it.
+            let rev = doc["_rev"]
+                .as_str()
+                .map(str::to_string)
+                .or_else(|| row.changes.first().map(|c| c.rev.clone()))
+                .ok_or_else(|| decode(format!("change {} has no revision", row.id)))?;
+            let deleted = row.deleted || doc["_deleted"].as_bool() == Some(true);
+            Ok(DocChange {
+                id: row.id,
+                rev,
+                deleted,
+                doc,
+            })
+        })
+        .collect::<Result<_, SourceError>>()?;
+    let seq = match feed.last_seq {
+        Seq::Text(s) => s,
+        Seq::Number(n) => n.to_string(),
+    };
+    Ok(Batch { seq, changes })
+}
+
+#[cfg(test)]
+mod tests;

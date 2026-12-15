@@ -10,6 +10,24 @@
 
 pub mod contract;
 
+/// One changed document, as the source delivers it.
+#[derive(Clone, Debug, PartialEq)]
+pub struct DocChange {
+    pub id: String,
+    /// The revision of `doc`.
+    pub rev: String,
+    pub deleted: bool,
+    /// The document itself. A deletion carries only its tombstone.
+    pub doc: serde_json::Value,
+}
+
+/// Changes read in one request. `seq` is the position to resume from after them.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Batch {
+    pub seq: String,
+    pub changes: Vec<DocChange>,
+}
+
 use std::collections::{HashMap, HashSet};
 use std::fmt;
 

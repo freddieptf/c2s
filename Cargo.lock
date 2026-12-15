@@ -315,6 +315,7 @@ name = "c2s-core"
 version = "0.1.0"
 dependencies = [
  "async-trait",
+ "serde_json",
 ]
 
 [[package]]
@@ -362,6 +363,20 @@ dependencies = [
  "async-trait",
  "c2s-core",
  "libsql",
+ "tokio",
+]
+
+[[package]]
+name = "c2s-source"
+version = "0.1.0"
+dependencies = [
+ "base64 0.22.1",
+ "c2s-core",
+ "log",
+ "percent-encoding",
+ "reqwest",
+ "serde",
+ "serde_json",
  "tokio",
 ]
 
