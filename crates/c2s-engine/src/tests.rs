@@ -800,9 +800,9 @@ async fn a_changed_definition_is_refused() {
     let moved = BY_MONTH.replace("sinks: [a, b]", "sinks: [b]");
     Engine::open(config(&state, &[&moved])).await.unwrap();
 
-    let other_field =
-        yaml(&state, &[BY_MONTH]).replace("\"doc->>'_id'\"", "\"lower(doc->>'_id')\"");
-    let error = Engine::open(Config::parse(&other_field).unwrap())
+    // A field's type cannot change under the rows stored for it.
+    let other_type = yaml(&state, &[BY_MONTH]).replace("type: timestamp", "type: text");
+    let error = Engine::open(Config::parse(&other_type).unwrap())
         .await
         .err()
         .expect("refused");
@@ -1226,7 +1226,11 @@ async fn changes_that_cancel_out_still_move_the_sink_forward() {
 // ---- one feed, several types of documents ----
 
 fn types_config(state: &str, extra_source: &str) -> Config {
-    Config::parse(&format!(
+    Config::parse(&types_yaml(state, extra_source, "")).unwrap()
+}
+
+fn types_yaml(state: &str, extra_source: &str, extra_views: &str) -> String {
+    format!(
         r#"
 state: {state:?}
 feeds:
@@ -1256,9 +1260,9 @@ views:
       - {{name: place, expr: place}}
     aggregates:
       - {{name: entries, count: id}}
+{extra_views}
 "#
-    ))
-    .unwrap()
+    )
 }
 
 fn typed_doc(id: &str, doc_type: &str, place: &str) -> DocChange {
@@ -1351,26 +1355,211 @@ async fn a_batch_nobody_wants_changes_nothing() {
     assert_eq!(h.engine.outbox_len().await.unwrap(), 0);
 }
 
-#[tokio::test]
-async fn a_source_added_to_a_feed_already_read_is_refused() {
-    let state = temp_state("late-source");
-    let h = Harness::with(Engine::open(types_config(&state, "")).await.unwrap()).await;
-    feed_batch(&h, 1, vec![typed_doc("d1", "item", "alpha")]).await;
-    drop(h);
-
-    let extra = r#"      - id: extras
+const EXTRAS: &str = r#"      - id: extras
         where: "doc->>'type' = 'extra'"
         fields:
-          - {name: id, expr: "doc->>'_id'", type: text}"#;
-    let error = Engine::open(types_config(&state, extra))
+          - {name: id, expr: "doc->>'_id'", type: text}
+          - {name: place, expr: "doc->'data'->>'place'", type: text}"#;
+
+/// How many changes a view has had queued for its sinks since a batch.
+async fn outbox_after(h: &Harness, view: &str, batch: i64) -> i64 {
+    let mut rows = h
+        .engine
+        .conn
+        .query(
+            "SELECT COUNT(*) FROM outbox WHERE view = ?1 AND batch > ?2",
+            params![view.to_string(), batch],
+        )
         .await
-        .err()
-        .expect("refused");
-    assert!(matches!(error, EngineError::Changed(_)), "{error}");
-    assert!(error.to_string().contains("extras"), "{error}");
-    // The same config as before still opens.
-    Engine::open(types_config(&state, "")).await.unwrap();
+        .unwrap();
+    rows.next().await.unwrap().unwrap().get(0).unwrap()
+}
+
+fn doc_with(id: &str, doc_type: &str, data: serde_json::Value) -> DocChange {
+    DocChange {
+        id: id.into(),
+        rev: "1-x".into(),
+        deleted: false,
+        doc: json!({"_id": id, "_rev": "1-x", "type": doc_type, "data": data}),
+    }
+}
+
+#[tokio::test]
+async fn a_source_added_to_a_feed_already_read_is_filled_by_reading_it_again() {
+    let state = temp_state("late-source");
+    let h = Harness::with(Engine::open(types_config(&state, "")).await.unwrap()).await;
+    let docs = vec![
+        typed_doc("d1", "item", "alpha"),
+        typed_doc("d2", "entry", "beta"),
+        typed_doc("d3", "extra", "gamma"),
+        typed_doc("d4", "extra", "delta"),
+    ];
+    feed_batch(&h, 1, docs.clone()).await;
+    h.deliver().await;
+    drop(h);
+
+    let views = "  - {name: extra_rows, from: extras, key: [id], sinks: [a]}";
+    let config = Config::parse(&types_yaml(&state, EXTRAS, views)).unwrap();
+    let engine = Engine::open(config).await.unwrap();
+    // The feed starts over, since the documents of the new source were not kept.
+    assert_eq!(engine.seq("all").await.unwrap().as_deref(), Some("0"));
+    let h = Harness::with(engine).await;
+    feed_batch(&h, 2, docs).await;
+    h.deliver().await;
+
+    assert_eq!(
+        h.a.rows("extra_rows"),
+        vec![row(&["d3", "gamma"]), row(&["d4", "delta"])]
+    );
+    // What was already there did not change, so nothing was sent for it.
+    assert_eq!(outbox_after(&h, "item_rows", 1).await, 0);
+    assert_eq!(outbox_after(&h, "entries_by_label", 1).await, 0);
+    assert_eq!(h.a.rows("item_rows"), vec![row(&["d1", "alpha"])]);
     clean(&state);
+}
+
+/// A field added to a source, and an expression and a condition changed, are
+/// made good by reading the feed again. Views follow by the difference.
+#[tokio::test]
+async fn a_changed_source_is_corrected_by_reading_it_again() {
+    let state = temp_state("changed-source");
+    let docs = vec![
+        doc_with(
+            "d1",
+            "item",
+            json!({"place": "alpha", "alt": "north", "size": 3}),
+        ),
+        doc_with(
+            "d2",
+            "item",
+            json!({"place": "beta", "alt": "south", "size": 4}),
+        ),
+        doc_with(
+            "d3",
+            "item",
+            json!({"place": "alpha", "alt": "south", "size": 5}),
+        ),
+    ];
+    let h = Harness::with(Engine::open(types_config(&state, "")).await.unwrap()).await;
+    feed_batch(&h, 1, docs.clone()).await;
+    h.deliver().await;
+    assert_eq!(h.a.rows("item_rows").len(), 3);
+    drop(h);
+
+    // A new field, read from the documents again, and a view over it. The
+    // old view lists its fields, so that it stays as it was.
+    let sizes = r#"  - name: sizes
+    from: items
+    sinks: [a]
+    group_by:
+      - {name: place, expr: place}
+    aggregates:
+      - {name: total, sum: size}"#;
+    let items_end = "type: text}\n      - id: entries";
+    let with_size_field = "type: text}\n          - {name: size, expr: \"doc->'data'->>'size'\", type: integer}\n      - id: entries";
+    let with_size = types_yaml(&state, "", sizes)
+        .replace(
+            "{name: item_rows, from: items, key: [id], sinks: [a]}",
+            "{name: item_rows, from: items, key: [id], fields: [id, place], sinks: [a]}",
+        )
+        .replacen(items_end, with_size_field, 1);
+    let engine = Engine::open(Config::parse(&with_size).unwrap())
+        .await
+        .unwrap();
+    assert_eq!(engine.seq("all").await.unwrap().as_deref(), Some("0"));
+    let h = Harness::with(engine).await;
+    feed_batch(&h, 2, docs.clone()).await;
+    h.deliver().await;
+    assert_eq!(
+        sorted(h.engine.view_rows("sizes").await.unwrap()),
+        vec![
+            vec![text(Some("alpha")), Real(8.0)],
+            vec![text(Some("beta")), Real(4.0)]
+        ]
+    );
+    assert_eq!(
+        h.a.rows("sizes"),
+        sorted(h.engine.view_rows("sizes").await.unwrap())
+    );
+    assert_eq!(outbox_after(&h, "item_rows", 1).await, 0);
+    drop(h);
+
+    // The place now comes from another part of the document: rows and totals follow.
+    let moved = with_size.replace("doc->'data'->>'place'", "doc->'data'->>'alt'");
+    let engine = Engine::open(Config::parse(&moved).unwrap()).await.unwrap();
+    assert_eq!(engine.seq("all").await.unwrap().as_deref(), Some("0"));
+    let h = Harness::with(engine).await;
+    feed_batch(&h, 3, docs.clone()).await;
+    h.deliver().await;
+    assert_eq!(
+        h.a.rows("item_rows"),
+        vec![
+            row(&["d1", "north"]),
+            row(&["d2", "south"]),
+            row(&["d3", "south"])
+        ]
+    );
+    assert_eq!(
+        h.a.rows("sizes"),
+        vec![
+            vec![text(Some("north")), Real(3.0)],
+            vec![text(Some("south")), Real(9.0)]
+        ]
+    );
+    drop(h);
+
+    // A narrower condition drops the rows that no longer match.
+    let narrower = moved.replace(
+        "where: \"doc->>'type' = 'item'\"",
+        "where: \"doc->>'type' = 'item' AND doc->'data'->>'size' > 3\"",
+    );
+    let engine = Engine::open(Config::parse(&narrower).unwrap())
+        .await
+        .unwrap();
+    let h = Harness::with(engine).await;
+    feed_batch(&h, 4, docs).await;
+    h.deliver().await;
+    assert_eq!(
+        h.a.rows("item_rows"),
+        vec![row(&["d2", "south"]), row(&["d3", "south"])]
+    );
+    assert_eq!(
+        h.a.rows("sizes"),
+        vec![vec![text(Some("south")), Real(9.0)]]
+    );
+    clean(&state);
+}
+
+#[tokio::test]
+async fn views_stored_with_their_source_fields_are_still_accepted() {
+    let state = temp_state("legacy-view");
+    let engine = Engine::open(types_config(&state, "")).await.unwrap();
+    // How an older version stored a definition: with the source's fields in it.
+    let key = "def:view:item_rows";
+    let current = engine.meta(key).await.unwrap().unwrap();
+    let mut legacy: serde_json::Value = serde_json::from_str(&current).unwrap();
+    legacy["feed"] = json!("{\"fields\":[]}");
+    engine.set_meta(key, &legacy.to_string()).await.unwrap();
+    drop(engine);
+
+    let engine = Engine::open(types_config(&state, "")).await.unwrap();
+    assert_eq!(engine.meta(key).await.unwrap().unwrap(), current);
+    clean(&state);
+}
+
+#[tokio::test]
+async fn a_feed_can_be_made_to_start_over() {
+    let h = Harness::with(Engine::open(types_config(":memory:", "")).await.unwrap()).await;
+    feed_batch(&h, 1, vec![typed_doc("d1", "item", "alpha")]).await;
+    assert_eq!(h.engine.seq("all").await.unwrap().as_deref(), Some("1-s"));
+    h.engine.reprocess("all").await.unwrap();
+    assert_eq!(h.engine.seq("all").await.unwrap().as_deref(), Some("0"));
+    assert!(h.engine.reprocess("nope").await.is_err());
+    // Reading it again changes nothing.
+    feed_batch(&h, 2, vec![typed_doc("d1", "item", "alpha")]).await;
+    h.deliver().await;
+    assert_eq!(h.a.rows("item_rows"), vec![row(&["d1", "alpha"])]);
+    assert_eq!(outbox_after(&h, "item_rows", 1).await, 0);
 }
 
 #[test]
@@ -1399,6 +1588,10 @@ fn feeds_need_fields_or_sources_and_source_names_are_unique() {
 // ---- several feeds with the same shape ----
 
 fn shared_config(state: &str, with_second: bool, view_key: &str) -> Config {
+    shared_config_named(state, with_second, view_key, "rows")
+}
+
+fn shared_config_named(state: &str, with_second: bool, view_key: &str, rows: &str) -> Config {
     let second = if with_second {
         "  - {id: secondary, like: primary, url_env: SECONDARY_URL}"
     } else {
@@ -1432,7 +1625,7 @@ sinks:
   - {{id: a, type: sqlite, path: a.db}}
   - {{id: b, type: sqlite, path: b.db}}
 views:
-  - {{name: rows, from: primary, key: {view_key}, sinks: [a]}}
+  - {{name: {rows}, from: primary, key: {view_key}, sinks: [a]}}
   - name: by_place
     from: primary
     sinks: [a]
@@ -1523,7 +1716,7 @@ async fn feeds_with_one_shape_fill_the_same_tables() {
 }
 
 #[tokio::test]
-async fn a_second_feed_cannot_be_added_to_state_built_for_one() {
+async fn a_second_feed_can_be_added_to_state_built_for_one() {
     let state = temp_state("second-feed");
     let h = Harness::with(
         Engine::open(shared_config(&state, false, "[id]"))
@@ -1531,20 +1724,58 @@ async fn a_second_feed_cannot_be_added_to_state_built_for_one() {
             .unwrap(),
     )
     .await;
-    batch_for(&h, "primary", 1, vec![typed_doc("p1", "item", "alpha")]).await;
+    batch_for(
+        &h,
+        "primary",
+        1,
+        vec![
+            typed_doc("p1", "item", "alpha"),
+            typed_doc("p2", "item", "beta"),
+        ],
+    )
+    .await;
     drop(h);
-    // Its table has no `feed` column, and its rows no feed to tell them apart.
-    let error = Engine::open(shared_config(&state, true, "[feed, id]"))
+
+    // The view that had `id` for a key cannot take a feed in it, so it is
+    // replaced by one that can.
+    let config = shared_config_named(&state, true, "[feed, id]", "rows_by_feed");
+    let engine = Engine::open(config).await.unwrap();
+    // What was stored is kept and belongs to the feed that was read, which
+    // needs no reading again.
+    assert_eq!(
+        engine.seq("primary").await.unwrap().as_deref(),
+        Some("1-primary")
+    );
+    let h = Harness::with(engine).await;
+    h.deliver().await;
+    assert_eq!(
+        h.a.rows("rows_by_feed"),
+        vec![
+            vec![text(Some("primary")), text(Some("p1")), text(Some("alpha"))],
+            vec![text(Some("primary")), text(Some("p2")), text(Some("beta"))],
+        ]
+    );
+    batch_for(&h, "secondary", 1, vec![typed_doc("p1", "item", "alpha")]).await;
+    h.deliver().await;
+    assert_eq!(h.a.rows("rows_by_feed").len(), 3);
+    let by_place = sorted(h.engine.view_rows("by_place").await.unwrap());
+    assert_eq!(
+        by_place,
+        vec![
+            vec![text(Some("alpha")), Integer(2)],
+            vec![text(Some("beta")), Integer(1)]
+        ]
+    );
+    drop(h);
+
+    // A shared source cannot go back to one feed, nor lose one.
+    let error = Engine::open(shared_config(&state, false, "[id]"))
         .await
         .err()
         .expect("refused");
     assert!(matches!(error, EngineError::Changed(_)), "{error}");
-    Engine::open(shared_config(&state, false, "[id]"))
-        .await
-        .unwrap();
     clean(&state);
 }
-
 #[test]
 fn shared_feeds_are_checked() {
     let parse = |extra: &str, key: &str| {

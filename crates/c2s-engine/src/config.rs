@@ -276,8 +276,10 @@ impl View {
         }
     }
 
-    /// Changes whenever the view's rows would have to change.
-    pub fn definition(&self, source: &Source) -> String {
+    /// Changes whenever the view's rows would have to change. It does not
+    /// cover the source's fields: if those change, the source is read again
+    /// and the view follows by the difference.
+    pub fn definition(&self) -> String {
         let kind = match &self.kind {
             ViewKind::Copy { columns, key } => json!({ "columns": columns, "key": key }),
             ViewKind::Aggregate {
@@ -298,7 +300,7 @@ impl View {
                     .collect::<Vec<_>>(),
             }),
         };
-        let mut definition = json!({ "feed": source.definition(), "kind": kind });
+        let mut definition = json!({ "kind": kind });
         if let Some(join) = &self.join {
             definition["join"] = json!([join.source, format!("{:?}", join.kind), join.on]);
         }

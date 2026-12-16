@@ -10,6 +10,7 @@
 mod aggregate;
 pub mod config;
 mod join;
+mod migrate;
 
 use std::fmt;
 use std::sync::Arc;
@@ -20,6 +21,7 @@ use c2s_core::{
 };
 use config::{Config, Source, View, ViewKind};
 use libsql::{params, Builder, Connection};
+use log::info;
 use tokio::sync::{watch, Mutex};
 use tokio::task::JoinHandle;
 
@@ -195,61 +197,30 @@ impl Engine {
             let key = format!("def:feed:{}", source.id);
             let definition = source.definition();
             match self.meta(&key).await? {
-                Some(stored) if stored != definition => {
-                    return Err(EngineError::Changed(format!(
-                        "source {} was changed since its state was built. Restore the old config, \
-                         or delete {} and each sink's tables to start over",
-                        source.id, self.config.state
-                    )))
-                }
-                Some(_) => {}
-                None => {
-                    // Documents are not kept, so a source added to a feed that has
-                    // already been read would miss everything read before.
-                    for feed in &source.feeds {
-                        if self.meta(&format!("seq:{feed}")).await?.is_some() {
-                            return Err(EngineError::Changed(format!(
-                                "source {} is new, but feed {feed} was already read, so it would \
-                                 miss the documents read before. Put it in a new feed, or delete \
-                                 {} and each sink's tables to start over",
-                                source.id, self.config.state
-                            )));
-                        }
-                    }
-                    let fields: Vec<String> = source
-                        .fields
-                        .iter()
-                        .map(|f| format!("{} {}", quote_ident(&f.name), sqlite_type(f.ty)))
-                        .collect();
-                    self.conn
-                        .execute(
-                            &format!(
-                                "CREATE TABLE IF NOT EXISTS {} (_id TEXT NOT NULL, {}, PRIMARY KEY {})",
-                                feed_table(&source.id),
-                                fields.join(", "),
-                                if source.shared() { "(feed, _id)" } else { "(_id)" }
-                            ),
-                            (),
-                        )
-                        .await?;
-                    self.set_meta(&key, &definition).await?;
-                }
+                Some(stored) if stored == definition => {}
+                Some(stored) => self.migrate_source(source, &stored).await?,
+                None => self.create_source(source).await?,
             }
         }
 
         for view in &self.config.views {
             let source = &view.input;
             let key = format!("def:view:{}", view.name);
-            let definition = view.definition(source);
+            let definition = view.definition();
             match self.meta(&key).await? {
-                Some(stored) if stored != definition => {
+                Some(stored) if !same_view(&stored, &definition) => {
                     return Err(EngineError::Changed(format!(
                         "view {} was changed since its table was built. Restore the old config, \
                          or rename the view to add it as a new one",
                         view.name
                     )))
                 }
-                Some(_) => {}
+                Some(stored) => {
+                    // Older state also holds the source's fields in the definition.
+                    if stored != definition {
+                        self.set_meta(&key, &definition).await?;
+                    }
+                }
                 None => {
                     // A view added later is filled from the rows already stored,
                     // and its sinks start from a snapshot.
@@ -282,7 +253,157 @@ impl Engine {
                 }
             }
         }
+        self.ensure_indexes().await
+    }
+
+    /// Makes sure the indexes views look rows up by exist. Rebuilding the
+    /// table of a source drops its indexes.
+    async fn ensure_indexes(&self) -> Result<(), EngineError> {
+        for view in &self.config.views {
+            let mut statements = vec![];
+            if let Some(join) = &view.join {
+                let (left, right) = self.sides(view, join);
+                statements.extend(join::indexes(left, right, join));
+            }
+            if let ViewKind::Aggregate {
+                group_by,
+                aggregates,
+            } = &view.kind
+            {
+                if aggregate::extremes(aggregates).next().is_some() {
+                    let rows = feed_table(&view.input.id);
+                    statements.push(aggregate::group_index(&view.name, &rows, group_by));
+                }
+            }
+            for statement in statements {
+                self.conn.execute(&statement, ()).await?;
+            }
+        }
         Ok(())
+    }
+
+    /// Creates the table of a source that has none. If its feeds were read
+    /// before, they are read again from the start, since the documents were
+    /// not kept for this source.
+    async fn create_source(&self, source: &Source) -> Result<(), EngineError> {
+        let read = self.feeds_read(source).await?;
+        let tx = self.conn.transaction().await?;
+        tx.execute(&create_table(source, &feed_table(&source.id)), ())
+            .await?;
+        for feed in &read {
+            put_meta(&tx, &format!("seq:{feed}"), "0").await?;
+        }
+        put_meta(
+            &tx,
+            &format!("def:feed:{}", source.id),
+            &source.definition(),
+        )
+        .await?;
+        tx.commit().await?;
+        if !read.is_empty() {
+            info!(
+                "source {} is new: reading {} again",
+                source.id,
+                read.join(", ")
+            );
+        }
+        Ok(())
+    }
+
+    /// Brings the table of a source in line with its changed definition. The
+    /// rows it holds are corrected by reading its feeds again.
+    async fn migrate_source(&self, source: &Source, stored: &str) -> Result<(), EngineError> {
+        let refuse = |why: String| {
+            EngineError::Changed(format!(
+                "source {} was changed in a way that cannot be applied: {why}. Restore the old \
+                 config, or delete {} and each sink's tables to start over",
+                source.id, self.config.state
+            ))
+        };
+        let plan = migrate::plan(stored, source).map_err(refuse)?;
+        let read = self.feeds_read(source).await?;
+        let table = feed_table(&source.id);
+
+        let tx = self.conn.transaction().await?;
+        if plan.share {
+            // The rows stored so far came from the one feed that was read.
+            let owner = match read.as_slice() {
+                [] => source.feeds[0].clone(),
+                [one] => one.clone(),
+                _ => return Err(refuse("several of its feeds were read already".into())),
+            };
+            let kept: Vec<&str> = plan
+                .stored
+                .iter()
+                .map(String::as_str)
+                .filter(|name| source.field(name).is_some())
+                .collect();
+            let next = feed_table(&format!("{}__shared", source.id));
+            let columns = names(&kept);
+            for statement in [
+                create_table(source, &next),
+                format!(
+                    "INSERT INTO {next} (_id, feed, {columns}) SELECT _id, '{owner}', {columns} FROM {table}"
+                ),
+                format!("DROP TABLE {table}"),
+                format!("ALTER TABLE {next} RENAME TO {table}"),
+            ] {
+                tx.execute(&statement, ()).await?;
+            }
+        }
+        for field in plan.add.iter().filter(|_| !plan.share) {
+            tx.execute(
+                &format!(
+                    "ALTER TABLE {table} ADD COLUMN {} {}",
+                    quote_ident(&field.name),
+                    sqlite_type(field.ty)
+                ),
+                (),
+            )
+            .await?;
+        }
+        let again: &[String] = if plan.reprocess { &read } else { &[] };
+        for feed in again {
+            put_meta(&tx, &format!("seq:{feed}"), "0").await?;
+        }
+        put_meta(
+            &tx,
+            &format!("def:feed:{}", source.id),
+            &source.definition(),
+        )
+        .await?;
+        tx.commit().await?;
+        if !again.is_empty() {
+            info!(
+                "source {} changed: reading {} again",
+                source.id,
+                again.join(", ")
+            );
+        }
+        Ok(())
+    }
+
+    /// The feeds of a source that have been read, wholly or in part.
+    async fn feeds_read(&self, source: &Source) -> Result<Vec<String>, EngineError> {
+        let mut read = vec![];
+        for feed in &source.feeds {
+            if self.meta(&format!("seq:{feed}")).await?.is_some() {
+                read.push(feed.clone());
+            }
+        }
+        Ok(read)
+    }
+
+    /// Makes a feed start again from the first change. Rows that did not
+    /// change cost nothing, so this is how to pick up documents after a
+    /// mistake or an outage that lost some, or to refill what a changed
+    /// source needs.
+    pub async fn reprocess(&self, feed: &str) -> Result<(), EngineError> {
+        if self.config.feed(feed).is_none() {
+            return Err(EngineError::Data(format!("unknown feed {feed}")));
+        }
+        let _guard = self.lock.lock().await;
+        self.set_meta(&format!("seq:{feed}"), "0").await
     }
 
     /// The two sources of a join view.
@@ -399,11 +520,18 @@ impl Engine {
                     "INSERT INTO _new (_id, {columns}) SELECT _id, {} FROM _docs WHERE _deleted = 0{matching}",
                     exprs.join(", ")
                 ),
+                // Only rows that differ: a document saved again with the same
+                // projected values changes nothing, and neither does reading
+                // a feed again for the documents it already holds.
+                format!(
+                    "CREATE TEMP TABLE _old AS
+                     SELECT _id, {columns} FROM {table} WHERE _id IN (SELECT _id FROM _docs){mine}"
+                ),
                 format!(
                     "CREATE TEMP TABLE _changes AS
-                     SELECT -1 AS _weight, _id, {columns} FROM {table} WHERE _id IN (SELECT _id FROM _docs){mine}
+                     SELECT -1 AS _weight, * FROM (SELECT * FROM _old EXCEPT SELECT _id, {columns} FROM _new)
                      UNION ALL
-                     SELECT 1, _id, {columns} FROM _new"
+                     SELECT 1, * FROM (SELECT _id, {columns} FROM _new EXCEPT SELECT * FROM _old)"
                 ),
             ] {
                 tx.execute(&statement, ())
@@ -438,7 +566,7 @@ impl Engine {
                     }
                 }
             }
-            for temp in ["_new", "_changes"] {
+            for temp in ["_new", "_old", "_changes"] {
                 tx.execute(&format!("DROP TABLE {temp}"), ()).await?;
             }
         }
@@ -799,6 +927,47 @@ async fn create_view_table(
     )
     .await?;
     Ok(())
+}
+
+async fn put_meta(conn: &Connection, key: &str, value: &str) -> Result<(), EngineError> {
+    conn.execute(
+        "INSERT INTO meta (key, value) VALUES (?1, ?2)
+         ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value",
+        params![key, value],
+    )
+    .await?;
+    Ok(())
+}
+
+/// The statement that creates the table of a source under a name.
+fn create_table(source: &Source, name: &str) -> String {
+    let fields: Vec<String> = source
+        .fields
+        .iter()
+        .map(|f| format!("{} {}", quote_ident(&f.name), sqlite_type(f.ty)))
+        .collect();
+    let key = if source.shared() {
+        "(feed, _id)"
+    } else {
+        "(_id)"
+    };
+    format!(
+        "CREATE TABLE IF NOT EXISTS {name} (_id TEXT NOT NULL, {}, PRIMARY KEY {key})",
+        fields.join(", ")
+    )
+}
+
+/// Whether a stored view definition is the one the config gives now.
+/// Older state also had the source's fields in it, which are ignored.
+fn same_view(stored: &str, current: &str) -> bool {
+    let parse = |text: &str| serde_json::from_str::<serde_json::Value>(text).ok();
+    let (Some(mut stored), Some(current)) = (parse(stored), parse(current)) else {
+        return false;
+    };
+    if let Some(object) = stored.as_object_mut() {
+        object.remove("feed");
+    }
+    stored == current
 }
 
 /// Whether the changes of a source reach the view: it reads the source, or

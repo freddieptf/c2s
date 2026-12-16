@@ -26,7 +26,19 @@ async fn open_sink(kind: &SinkKind) -> Result<Arc<dyn Sink>, String> {
 }
 
 async fn run() -> Result<(), String> {
-    let path = env::args().nth(1).unwrap_or_else(|| "stream.yml".into());
+    // `c2s [config] [--reprocess <feed>]...`
+    let mut args = env::args().skip(1);
+    let mut path = None;
+    let mut reprocess = vec![];
+    while let Some(arg) = args.next() {
+        match arg.as_str() {
+            "--reprocess" => {
+                reprocess.push(args.next().ok_or("--reprocess needs a feed id")?);
+            }
+            _ => path = Some(arg),
+        }
+    }
+    let path = path.unwrap_or_else(|| "stream.yml".into());
     let text = fs::read_to_string(&path).map_err(|e| format!("cannot read {path}: {e}"))?;
     let config = Config::parse(&text).map_err(|e| format!("{path}: {e}"))?;
 
@@ -35,6 +47,11 @@ async fn run() -> Result<(), String> {
             .await
             .map_err(|e| e.to_string())?,
     );
+
+    for feed in &reprocess {
+        engine.reprocess(feed).await.map_err(|e| e.to_string())?;
+        info!("feed {feed} will be read again from the start");
+    }
 
     for sink in &config.sinks {
         let opened = open_sink(&sink.kind)

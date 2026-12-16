@@ -10,7 +10,7 @@ CouchDB _changes ─▶ source ─▶ engine ─▶ outbox ─▶ sinks (SQLite,
 ## Run
 
 ```
-CONN_STR=https://user:pass@couch.example/db PG_URL=postgres://... c2s [stream.yml]
+CONN_STR=https://user:pass@couch.example/db PG_URL=postgres://... c2s [stream.yml] [--reprocess <feed>]...
 ```
 
 Credentials are sent as basic auth and never logged. Keep passwords out of `stream.yml`; a Postgres sink reads its URL from the variable named by `url_env`.
@@ -168,9 +168,27 @@ Give each aggregate exactly one of the six functions. Groups with no documents l
 - `min` and `max` keep only the extreme. A new value is merged into it. When a removed document held the stored extreme, that group is read again from the stored rows of the source, through an index on the group keys. The group expressions must give the same result every time they are evaluated.
 - `count_distinct` keeps a table of every distinct value in each group, with how many documents hold it, because a value can only be dropped once nobody holds it. On a column that differs in every document that is about one row per document.
 
-Editing a source or view after its state was built is refused at startup, because the stored rows would no longer match. Add a new view instead; it is filled from the stored rows. Changing a view's `sinks` is allowed.
+## Changing the config
 
-Documents are not kept, so these are also refused once a feed has been read, as the new rows would miss everything read before: adding a source to a feed, and adding a second feed to a source (its table needs the `feed` column). Put the new source in a new feed, or start over by deleting the state file and the sinks' tables.
+The state file is built from the config, and most changes can be made later:
+
+| Change | What happens |
+|---|---|
+| A new view | It is filled from the rows already stored, and its sinks start from a snapshot. |
+| A view's `sinks` | Applied. |
+| A new source in a feed that was already read | Its table is created and the feed is read again from the start to fill it. |
+| A new field in a source, or a changed `expr` or `where` | The feeds of the source are read again. Rows that changed are corrected, and the views and sinks receive only the difference. |
+| A second feed (`like`) for a source | Its table gets the `feed` column. The rows stored so far belong to the feed that was read, and the new feed is read from the start. |
+
+Reading a feed again starts from its first change at the next start, and the log says so. Documents that did not change cost no work, so the views are not rebuilt and nothing is sent to the sinks for them. It still reads the whole database. `--reprocess <feed>` does the same without any change to the config, for instance to pick up documents lost to an outage.
+
+These are refused at startup, with a message saying why:
+
+- A change to a view's own definition (`fields`, `key`, `group_by`, `aggregates`, `join`). Add a new view under another name instead.
+- A new type for a field, since the rows stored for it cannot follow.
+- Taking a feed out of a source, or going back from several feeds to one.
+
+To start over, delete the state file and the sinks' tables. A document that was purged from CouchDB, not deleted, is only dropped that way: no change tells c2s it is gone.
 
 ## Crates
 
