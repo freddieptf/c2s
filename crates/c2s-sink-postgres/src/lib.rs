@@ -173,11 +173,21 @@ impl Sink for PostgresSink {
             .iter()
             .map(|c| (c.name.clone(), Self::sql_type(c.ty).to_string()))
             .collect();
-        if existing != expected {
+        // A view can gain columns, always after the ones it had.
+        let Some(added) = expected.strip_prefix(existing.as_slice()) else {
             return Err(SinkError::Layout(format!(
                 "table {} exists with different columns than the view",
                 schema.name
             )));
+        };
+        for (name, ty) in added {
+            client
+                .batch_execute(&format!(
+                    "ALTER TABLE {table} ADD COLUMN IF NOT EXISTS {} {ty}",
+                    quote_ident(name)
+                ))
+                .await
+                .map_err(backend)?;
         }
         Ok(())
     }

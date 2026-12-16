@@ -133,7 +133,7 @@ impl Engine {
              CREATE TABLE IF NOT EXISTS pruned (view TEXT PRIMARY KEY, upto INTEGER NOT NULL);",
         )
         .await?;
-        let engine = Engine {
+        let mut engine = Engine {
             conn,
             config,
             lock: Mutex::new(()),
@@ -141,6 +141,7 @@ impl Engine {
             retry: (Duration::from_secs(1), Duration::from_secs(60)),
             max_rows: 10_000,
         };
+        engine.keep_column_order().await?;
         engine.set_up().await?;
         let batch = engine.batch().await?;
         engine.notify.send_replace(batch);
@@ -184,11 +185,28 @@ impl Engine {
         Ok(())
     }
 
+    /// Puts the columns of each copy view in the order its table was built
+    /// with, and any new ones after them, which is where a sink adds them.
+    async fn keep_column_order(&mut self) -> Result<(), EngineError> {
+        for i in 0..self.config.views.len() {
+            let key = format!("def:view:{}", self.config.views[i].name);
+            let Some(stored) = self.meta(&key).await? else {
+                continue;
+            };
+            let stored = stored_columns(&stored);
+            let ViewKind::Copy { columns, .. } = &mut self.config.views[i].kind else {
+                continue;
+            };
+            columns.sort_by_key(|c| stored.iter().position(|s| s == c).unwrap_or(stored.len()));
+        }
+        Ok(())
+    }
+
     /// Creates the tables for feeds and views, and refuses a config that no
     /// longer matches what is stored.
     async fn set_up(&self) -> Result<(), EngineError> {
         let _guard = self.lock.lock().await;
-        let current: u64 = self
+        let mut current: u64 = self
             .meta("batch")
             .await?
             .map_or(0, |b| b.parse().unwrap_or(0));
@@ -209,11 +227,15 @@ impl Engine {
             let definition = view.definition();
             match self.meta(&key).await? {
                 Some(stored) if !same_view(&stored, &definition) => {
+                    if let Some(added) = added_columns(&stored, &definition) {
+                        current = self.grow_view(view, &added, current).await?;
+                        continue;
+                    }
                     return Err(EngineError::Changed(format!(
                         "view {} was changed since its table was built. Restore the old config, \
                          or rename the view to add it as a new one",
                         view.name
-                    )))
+                    )));
                 }
                 Some(stored) => {
                     // Older state also holds the source's fields in the definition.
@@ -254,6 +276,63 @@ impl Engine {
             }
         }
         self.ensure_indexes().await
+    }
+
+    /// Adds columns to a copy view and fills them from the stored rows. The
+    /// sinks get the rows whose values this changes. Returns the number of
+    /// the latest batch, which is a new one if any had been applied.
+    async fn grow_view(
+        &self,
+        view: &View,
+        added: &[String],
+        current: u64,
+    ) -> Result<u64, EngineError> {
+        let source = &view.input;
+        let schema = view.schema(source);
+        let table = view_table(&view.name);
+        let number = current + 1;
+        let tx = self.conn.transaction().await?;
+        for column in schema.columns.iter().filter(|c| added.contains(&c.name)) {
+            tx.execute(
+                &format!(
+                    "ALTER TABLE {table} ADD COLUMN {} {}",
+                    quote_ident(&column.name),
+                    sqlite_type(column.ty)
+                ),
+                (),
+            )
+            .await?;
+            // Rows still waiting for a sink need a value for it too.
+            tx.execute(
+                "UPDATE outbox SET row = json_insert(row, '$[#]', NULL) WHERE view = ?1",
+                params![view.name.clone()],
+            )
+            .await?;
+        }
+        if current > 0 {
+            // Every row is taken out and put back. Those that come back the
+            // same cancel in the outbox.
+            tx.execute(
+                &format!(
+                    "INSERT INTO outbox (view, batch, op, row)
+                     SELECT ?1, ?2, -1, json_array({}) FROM {table}",
+                    row_json(&schema.columns)
+                ),
+                params![view.name.clone(), number as i64],
+            )
+            .await?;
+            tx.execute(&format!("DELETE FROM {table}"), ()).await?;
+            for statement in self.stored_rows(view) {
+                tx.execute(&statement, ()).await?;
+            }
+            apply_view(&tx, view, source, Some(number)).await?;
+            tx.execute("DROP TABLE _changes", ()).await?;
+            put_meta(&tx, "batch", &number.to_string()).await?;
+        }
+        put_meta(&tx, &format!("def:view:{}", view.name), &view.definition()).await?;
+        tx.commit().await?;
+        info!("view {} has new columns: {}", view.name, added.join(", "));
+        Ok(if current > 0 { number } else { 0 })
     }
 
     /// Makes sure the indexes views look rows up by exist. Rebuilding the
@@ -968,6 +1047,27 @@ fn same_view(stored: &str, current: &str) -> bool {
         object.remove("feed");
     }
     stored == current
+}
+
+/// The columns in a stored definition of a copy view.
+fn stored_columns(definition: &str) -> Vec<String> {
+    serde_json::from_str::<serde_json::Value>(definition)
+        .ok()
+        .and_then(|d| serde_json::from_value(d["kind"]["columns"].clone()).ok())
+        .unwrap_or_default()
+}
+
+/// The columns a copy view gained, if that is all that changed about it.
+fn added_columns(stored: &str, current: &str) -> Option<Vec<String>> {
+    let before = stored_columns(stored);
+    let after = stored_columns(current);
+    let added = after.strip_prefix(before.as_slice())?.to_vec();
+    if before.is_empty() || added.is_empty() {
+        return None;
+    }
+    let mut widened: serde_json::Value = serde_json::from_str(stored).ok()?;
+    widened["kind"]["columns"] = after.into();
+    same_view(&widened.to_string(), current).then_some(added)
 }
 
 /// Whether the changes of a source reach the view: it reads the source, or

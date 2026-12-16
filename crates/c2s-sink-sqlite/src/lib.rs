@@ -124,11 +124,21 @@ impl Sink for SqliteSink {
             .iter()
             .map(|c| (c.name.clone(), Self::declared_type(c.ty).to_string()))
             .collect();
-        if existing != expected {
+        // A view can gain columns, always after the ones it had.
+        let Some(added) = expected.strip_prefix(existing.as_slice()) else {
             return Err(SinkError::Layout(format!(
                 "table {} exists with different columns than the view",
                 schema.name
             )));
+        };
+        for (name, ty) in added {
+            self.conn
+                .execute(
+                    &format!("ALTER TABLE {table} ADD COLUMN {} {ty}", quote_ident(name)),
+                    (),
+                )
+                .await
+                .map_err(backend)?;
         }
         Ok(())
     }

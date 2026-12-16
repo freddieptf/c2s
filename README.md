@@ -176,6 +176,7 @@ The state file is built from the config, and most changes can be made later:
 |---|---|
 | A new view | It is filled from the rows already stored, and its sinks start from a snapshot. |
 | A view's `sinks` | Applied. |
+| A copy view gets more columns, by a new field in its source or a longer `fields` list | The columns are added at the end of the view's table and of the sinks' tables, and filled. |
 | A new source in a feed that was already read | Its table is created and the feed is read again from the start to fill it. |
 | A new field in a source, or a changed `expr` or `where` | The feeds of the source are read again. Rows that changed are corrected, and the views and sinks receive only the difference. |
 | A second feed (`like`) for a source | Its table gets the `feed` column. The rows stored so far belong to the feed that was read, and the new feed is read from the start. |
@@ -184,7 +185,7 @@ Reading a feed again starts from its first change at the next start, and the log
 
 These are refused at startup, with a message saying why:
 
-- A change to a view's own definition (`fields`, `key`, `group_by`, `aggregates`, `join`). Add a new view under another name instead.
+- Any other change to a view's own definition (a column taken out of `fields`, or a change to `key`, `group_by`, `aggregates` or `join`). Add a new view under another name instead.
 - A new type for a field, since the rows stored for it cannot follow.
 - Taking a feed out of a source, or going back from several feeds to one.
 

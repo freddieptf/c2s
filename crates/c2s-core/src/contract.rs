@@ -26,6 +26,7 @@ macro_rules! sink_contract_tests {
             position_starts_at_zero,
             prepare_is_repeatable,
             prepare_rejects_another_layout,
+            prepare_adds_new_columns,
             inserts_rows,
             update_replaces_the_row,
             delete_removes_the_row,
@@ -142,10 +143,10 @@ pub async fn prepare_rejects_another_layout<S: Inspect>(sink: &S) {
     let schema = items(&unique("layout"), &["id"]);
     sink.prepare(&schema).await.unwrap();
 
-    let mut extra = schema.clone();
-    extra.columns.push(column("more", T::Text));
+    let mut fewer = schema.clone();
+    fewer.columns.pop();
     assert!(matches!(
-        sink.prepare(&extra).await,
+        sink.prepare(&fewer).await,
         Err(SinkError::Layout(_))
     ));
 
@@ -155,6 +156,27 @@ pub async fn prepare_rejects_another_layout<S: Inspect>(sink: &S) {
         sink.prepare(&retyped).await,
         Err(SinkError::Layout(_))
     ));
+}
+
+pub async fn prepare_adds_new_columns<S: Inspect>(sink: &S) {
+    let schema = items(&unique("grow"), &["id"]);
+    sink.prepare(&schema).await.unwrap();
+    sink.apply(&schema, 1, &[insert("a", 1)]).await.unwrap();
+
+    let mut wider = schema.clone();
+    wider.columns.push(column("more", T::Text));
+    sink.prepare(&wider).await.unwrap();
+    sink.prepare(&wider).await.unwrap();
+    let mut old = item("a", 1);
+    old.push(Value::Null);
+    expect(sink, &wider, vec![old.clone()]).await;
+
+    let mut new = item("b", 2);
+    new.push(Value::Text("x".into()));
+    sink.apply(&wider, 2, &[Change::Insert(new.clone())])
+        .await
+        .unwrap();
+    expect(sink, &wider, vec![old, new]).await;
 }
 
 pub async fn inserts_rows<S: Inspect>(sink: &S) {

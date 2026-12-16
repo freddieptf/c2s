@@ -54,12 +54,17 @@ impl Sink for MemorySink {
     async fn prepare(&self, schema: &ViewSchema) -> Result<(), SinkError> {
         schema.validate()?;
         let mut views = self.views.lock().unwrap();
-        match views.get(&schema.name) {
-            Some(view) if view.columns != schema.columns => Err(SinkError::Layout(format!(
-                "{} has other columns",
-                schema.name
-            ))),
-            Some(_) => Ok(()),
+        match views.get_mut(&schema.name) {
+            Some(view) if !schema.columns.starts_with(&view.columns) => Err(SinkError::Layout(
+                format!("{} has other columns", schema.name),
+            )),
+            Some(view) => {
+                view.columns = schema.columns.clone();
+                for row in &mut view.rows {
+                    row.resize(schema.columns.len(), Value::Null);
+                }
+                Ok(())
+            }
             None => {
                 let view = MemView {
                     columns: schema.columns.clone(),
@@ -1985,4 +1990,114 @@ async fn an_extreme_held_twice_survives_losing_one_holder() {
     .await;
     h.run(&[Delete("b"), Delete("c"), Delete("e")]).await;
     check(&h, &model(&[]), "empty").await;
+}
+
+/// `types_yaml` with a `size` field in the source, ahead of nothing else in
+/// its table but in the middle of the joined or listed columns of a view.
+fn sized(yaml: &str) -> String {
+    let end = "type: text}\n      - id: entries";
+    let with_size = "type: text}\n          - {name: size, expr: \"doc->'data'->>'size'\", type: integer}\n      - id: entries";
+    assert!(yaml.contains(end));
+    yaml.replacen(end, with_size, 1)
+}
+
+/// A copy view with no `fields` list takes every field of its source, so it
+/// gains a column when the source gains a field.
+#[tokio::test]
+async fn a_copy_view_of_all_fields_gains_new_ones() {
+    let state = temp_state("grown-view");
+    let docs = vec![
+        doc_with("d1", "item", json!({"place": "alpha", "size": 3})),
+        doc_with("d2", "item", json!({"place": "beta"})),
+    ];
+    let h = Harness::with(Engine::open(types_config(&state, "")).await.unwrap()).await;
+    feed_batch(&h, 1, docs.clone()).await;
+    h.deliver().await;
+    // A change still waiting for the sink when the view grows.
+    h.a.set_down(true);
+    let late = doc_with("d3", "item", json!({"place": "alpha", "size": 7}));
+    feed_batch(&h, 2, vec![late.clone()]).await;
+    let Harness { engine, a, b, .. } = h;
+    drop(engine);
+    a.set_down(false);
+
+    let grown = sized(&types_yaml(&state, "", ""));
+    let engine = Engine::open(Config::parse(&grown).unwrap()).await.unwrap();
+    let mut h = Harness::with(engine).await;
+    h.a = a;
+    h.b = b;
+    h.engine.prepare_sink("a", &*h.a).await.unwrap();
+    h.deliver().await;
+    assert_eq!(
+        h.a.rows("item_rows"),
+        sorted(h.engine.view_rows("item_rows").await.unwrap())
+    );
+    assert!(h
+        .a
+        .rows("item_rows")
+        .iter()
+        .all(|r| r.last() == Some(&Value::Null)));
+
+    let mut all = docs;
+    all.push(late);
+    feed_batch(&h, 3, all).await;
+    h.deliver().await;
+    let rows = sorted(h.engine.view_rows("item_rows").await.unwrap());
+    assert_eq!(h.a.rows("item_rows"), rows);
+    let sizes: Vec<&Value> = rows.iter().filter_map(|r| r.last()).collect();
+    assert_eq!(sizes, [&Integer(3), &Value::Null, &Integer(7)]);
+    drop(h);
+
+    // The order kept is the one the table was built with, not the config's.
+    let again = Engine::open(Config::parse(&grown).unwrap()).await.unwrap();
+    assert_eq!(sorted(again.view_rows("item_rows").await.unwrap()), rows);
+    clean(&state);
+}
+
+/// Naming another field of the source in `fields` fills the column from the
+/// stored rows, without reading anything again.
+#[tokio::test]
+async fn a_field_added_to_a_copy_view_is_filled_from_the_stored_rows() {
+    let state = temp_state("wider-view");
+    let base = sized(&types_yaml(&state, "", ""));
+    let listed = |fields: &str| {
+        let yaml = base.replace(
+            "{name: item_rows, from: items, key: [id], sinks: [a]}",
+            &format!("{{name: item_rows, from: items, key: [id], fields: [{fields}], sinks: [a]}}"),
+        );
+        Config::parse(&yaml).unwrap()
+    };
+    let docs = vec![
+        doc_with("d1", "item", json!({"place": "alpha", "size": 3})),
+        doc_with("d2", "item", json!({"place": "beta"})),
+    ];
+    let h = Harness::with(Engine::open(listed("id, place")).await.unwrap()).await;
+    feed_batch(&h, 1, docs).await;
+    h.deliver().await;
+    let Harness { engine, a, b, .. } = h;
+    drop(engine);
+
+    let engine = Engine::open(listed("size, id, place")).await.unwrap();
+    assert_eq!(engine.seq("all").await.unwrap().as_deref(), Some("1-s"));
+    let mut h = Harness::with(engine).await;
+    h.a = a;
+    h.b = b;
+    h.engine.prepare_sink("a", &*h.a).await.unwrap();
+    // Only the row that has a size is sent: one out, one in.
+    let (_, sent_before) = h.a.calls("item_rows");
+    h.deliver().await;
+    assert_eq!(h.a.calls("item_rows").1 - sent_before, 2);
+    assert_eq!(
+        h.a.rows("item_rows"),
+        sorted(vec![
+            vec![text(Some("d1")), text(Some("alpha")), Integer(3)],
+            vec![text(Some("d2")), text(Some("beta")), Value::Null],
+        ])
+    );
+    drop(h);
+
+    // Taking a column away again is still refused.
+    let narrower = Engine::open(listed("id, place")).await;
+    assert!(matches!(narrower, Err(EngineError::Changed(_))));
+    clean(&state);
 }

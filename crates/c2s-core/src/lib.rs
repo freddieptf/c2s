@@ -111,8 +111,9 @@ impl std::error::Error for SinkError {}
 
 #[async_trait]
 pub trait Sink: Send + Sync {
-    /// Creates the view's table if it is missing, and fails with
-    /// [`SinkError::Layout`] if one exists with other columns. Safe to repeat.
+    /// Creates the view's table if it is missing. A table that has only the
+    /// first of the view's columns gets the others added, as NULL. Any other
+    /// difference fails with [`SinkError::Layout`]. Safe to repeat.
     async fn prepare(&self, schema: &ViewSchema) -> Result<(), SinkError>;
 
     /// The last batch applied to a view, or 0.
