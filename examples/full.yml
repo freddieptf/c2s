@@ -1,4 +1,5 @@
-# Copy to stream.yml and edit. Run: CONN_STR=<couchdb url> c2s stream.yml
+# Copy to stream.yml and edit. Run: CONN_STR=<couchdb url> PG_URL=<postgres url> c2s stream.yml
+# Every key is described in docs/config.md.
 
 # Where the engine keeps its own state (one projected row per document,
 # view tables, outbox, positions). Default: c2s-state.sqlite
@@ -90,7 +91,7 @@ views:
       - name: count_beta
         count: owner_id
         where: label = 'beta'
-      # min and max keep the extreme, count_distinct keeps every distinct value; see the README.
+      # min and max keep the extreme, count_distinct keeps every distinct value; see docs/config.md.
       - name: first_created
         min: created
         type: timestamp

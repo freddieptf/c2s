@@ -1106,7 +1106,7 @@ fn config_rejects_mistakes() {
 fn the_example_config_is_valid() {
     let text = std::fs::read_to_string(concat!(
         env!("CARGO_MANIFEST_DIR"),
-        "/../../stream.example.yml"
+        "/../../examples/full.yml"
     ))
     .unwrap();
     let config = Config::parse(&text).unwrap();
