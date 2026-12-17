@@ -3,7 +3,7 @@
 use std::fmt;
 use std::time::{Duration, Instant};
 
-use c2s_core::{Batch, DocChange};
+use c2s_core::{Batch, Connection, DocChange, Resolved, TlsFiles};
 use log::{error, warn};
 use percent_encoding::percent_decode_str;
 use reqwest::{Client, Url};
@@ -56,43 +56,141 @@ impl Default for Timing {
     }
 }
 
-pub struct CouchSource {
-    http: Client,
+/// Where to send requests, and as whom.
+struct Target {
     url: Url,
     /// Kept out of the URL so that it never shows up in errors or logs.
     credentials: Option<(String, String)>,
+}
+
+impl Target {
+    /// The user and password may be in the address, or given apart from it,
+    /// but not both ways.
+    fn new(resolved: &Resolved) -> Result<Self, SourceError> {
+        let bad = |what: &str| SourceError::Http(format!("bad connection string: {what}"));
+        let mut url = Url::parse(resolved.url.expose()).map_err(|e| bad(&e.to_string()))?;
+        let decode = |s: &str| percent_decode_str(s).decode_utf8_lossy().into_owned();
+        let in_url = (url.username() != "").then(|| decode(url.username()));
+        let password_in_url = url.password().map(decode);
+        let _ = url.set_username("");
+        let _ = url.set_password(None);
+        url.path_segments_mut()
+            .map_err(|_| bad("it needs a database path"))?
+            .pop_if_empty()
+            .push("_changes");
+
+        let apart = |secret: &Option<c2s_core::Secret>| secret.as_ref().map(|s| s.expose().into());
+        if in_url.is_some() && resolved.user.is_some() {
+            return Err(bad("the address has a user, and so does the user setting"));
+        }
+        if password_in_url.is_some() && resolved.password.is_some() {
+            return Err(bad(
+                "the address has a password, and so does the password setting",
+            ));
+        }
+        let user: Option<String> = in_url.or_else(|| apart(&resolved.user));
+        let password: Option<String> = password_in_url.or_else(|| apart(&resolved.password));
+        let credentials = match (user, password) {
+            (Some(user), password) => Some((user, password.unwrap_or_default())),
+            (None, Some(_)) => return Err(bad("a password needs a user")),
+            (None, None) => None,
+        };
+        Ok(Self { url, credentials })
+    }
+}
+
+pub struct CouchSource {
+    http: Client,
+    target: std::sync::Mutex<Target>,
+    /// Where the address and credentials come from, to read them again after
+    /// a failure, in case they were rotated.
+    connection: Option<Connection>,
     selector: String,
     limit: u32,
     timing: Timing,
+}
+
+/// Shows the address without credentials.
+impl fmt::Debug for CouchSource {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let target = self.target.lock().unwrap();
+        f.debug_struct("CouchSource")
+            .field("url", &target.url.as_str())
+            .field("authenticated", &target.credentials.is_some())
+            .finish()
+    }
+}
+
+fn client(tls: &TlsFiles) -> Result<Client, SourceError> {
+    let fail = |e: String| SourceError::Http(format!("tls: {e}"));
+    let mut builder = Client::builder();
+    if let Some(pem) = tls.ca().map_err(fail)? {
+        let certificate = reqwest::Certificate::from_pem(&pem)
+            .map_err(|_| fail("`ca_file` is not a PEM certificate".into()))?;
+        builder = builder.add_root_certificate(certificate);
+    }
+    if let Some((cert, key)) = tls.identity().map_err(fail)? {
+        let identity = reqwest::Identity::from_pkcs8_pem(&cert, &key)
+            .map_err(|_| fail("the client certificate and key are not usable PEM".into()))?;
+        builder = builder.identity(identity);
+    }
+    builder
+        .build()
+        .map_err(|e| fail(e.without_url().to_string()))
 }
 
 impl CouchSource {
     /// `conn_str` is the database URL, such as `https://user:pass@host:5984/db`.
     /// `selector` is the JSON body of the `_selector` filter.
     pub fn new(conn_str: &str, selector: &str) -> Result<Self, SourceError> {
-        let mut url = Url::parse(conn_str)
-            .map_err(|e| SourceError::Http(format!("bad connection string: {e}")))?;
-        let credentials = match url.username() {
-            "" => None,
-            user => {
-                let decode = |s: &str| percent_decode_str(s).decode_utf8_lossy().into_owned();
-                Some((decode(user), decode(url.password().unwrap_or(""))))
-            }
+        let resolved = Resolved {
+            url: c2s_core::Secret::new(conn_str),
+            user: None,
+            password: None,
         };
-        let _ = url.set_username("");
-        let _ = url.set_password(None);
-        url.path_segments_mut()
-            .map_err(|_| SourceError::Http("connection string needs a database path".into()))?
-            .pop_if_empty()
-            .push("_changes");
         Ok(Self {
             http: Client::new(),
-            url,
-            credentials,
+            target: Target::new(&resolved)?.into(),
+            connection: None,
             selector: selector.to_string(),
             limit: 256,
             timing: Timing::default(),
         })
+    }
+
+    /// Reads the address and credentials from where `connection` says. They
+    /// are read again after each failed request, so that a password that was
+    /// changed is picked up without a restart.
+    pub fn connect(connection: &Connection, selector: &str) -> Result<Self, SourceError> {
+        let resolved = connection
+            .endpoint
+            .read()
+            .map_err(|e| SourceError::Http(e.to_string()))?;
+        Ok(Self {
+            http: client(&connection.tls)?,
+            target: Target::new(&resolved)?.into(),
+            connection: Some(connection.clone()),
+            selector: selector.to_string(),
+            limit: 256,
+            timing: Timing::default(),
+        })
+    }
+
+    /// Takes the address and credentials from their source again. If that
+    /// fails the old ones stay.
+    fn reload(&self) {
+        let Some(connection) = &self.connection else {
+            return;
+        };
+        let read = connection
+            .endpoint
+            .read()
+            .map_err(|e| SourceError::Http(e.to_string()))
+            .and_then(|resolved| Target::new(&resolved));
+        match read {
+            Ok(target) => *self.target.lock().unwrap() = target,
+            Err(error) => warn!("cannot read the connection again, keeping the old one: {error}"),
+        }
     }
 
     /// The most changes returned by one request.
@@ -109,7 +207,10 @@ impl CouchSource {
     /// Waits for changes after `since`. Returns an empty batch, with the
     /// position to continue from, if none arrive before the timeout.
     pub async fn changes(&self, since: &str) -> Result<Batch, SourceError> {
-        let mut url = self.url.clone();
+        let (mut url, credentials) = {
+            let target = self.target.lock().unwrap();
+            (target.url.clone(), target.credentials.clone())
+        };
         url.query_pairs_mut()
             .append_pair("filter", "_selector")
             .append_pair("include_docs", "true")
@@ -124,19 +225,19 @@ impl CouchSource {
             .header(reqwest::header::CONTENT_TYPE, "application/json")
             .timeout(self.timing.longpoll + Duration::from_secs(30))
             .body(self.selector.clone());
-        if let Some((user, password)) = &self.credentials {
+        if let Some((user, password)) = &credentials {
             request = request.basic_auth(user, Some(password));
         }
 
         let response = request
             .send()
             .await
-            .map_err(|e| SourceError::Http(e.without_url().to_string()))?;
+            .map_err(|e| SourceError::Http(describe(e)))?;
         let status = response.status();
         let body = response
             .bytes()
             .await
-            .map_err(|e| SourceError::Http(e.without_url().to_string()))?;
+            .map_err(|e| SourceError::Http(describe(e)))?;
         if !status.is_success() {
             return Err(SourceError::Status {
                 code: status.as_u16(),
@@ -173,6 +274,7 @@ impl CouchSource {
                     Err(err) => {
                         warn!("changes request failed, retrying in {backoff:?}: {err}");
                         tokio::time::sleep(backoff).await;
+                        self.reload();
                         backoff = (backoff * 2).min(self.timing.retry_max);
                     }
                 }
@@ -181,6 +283,19 @@ impl CouchSource {
         });
         (receiver, task)
     }
+}
+
+/// A failed request, with the cause behind it, such as an untrusted
+/// certificate. The address, which could hold a password, is left out.
+fn describe(error: reqwest::Error) -> String {
+    let causes = std::iter::successors(std::error::Error::source(&error), |e| e.source())
+        .map(|e| e.to_string())
+        .collect::<Vec<_>>();
+    let head = error.without_url().to_string();
+    std::iter::once(head)
+        .chain(causes)
+        .collect::<Vec<_>>()
+        .join(": ")
 }
 
 /// CouchDB errors look like `{"error": "unauthorized", "reason": "..."}`.

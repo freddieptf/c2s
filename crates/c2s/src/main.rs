@@ -24,18 +24,11 @@ async fn open_sink(kind: &SinkKind) -> Result<Arc<dyn Sink>, String> {
         SinkKind::DuckDb { .. } => {
             Err("this build has no DuckDB support, build it with the `duckdb` feature".into())
         }
-        SinkKind::Postgres {
-            url_env,
-            schema,
-            ca_file,
-        } => {
-            let url = env::var(url_env).map_err(|_| format!("{url_env} is not set"))?;
-            Ok(Arc::new(
-                PostgresSink::connect(&url, schema, ca_file.as_deref())
-                    .await
-                    .map_err(|e| e.to_string())?,
-            ))
-        }
+        SinkKind::Postgres { connection, schema } => Ok(Arc::new(
+            PostgresSink::connect(connection.clone(), schema)
+                .await
+                .map_err(|e| e.to_string())?,
+        )),
     }
 }
 
@@ -81,11 +74,8 @@ async fn run() -> Result<(), String> {
             .await
             .map_err(|e| e.to_string())?
             .unwrap_or_else(|| "0".into());
-        // The address holds a password, so it comes from the environment.
-        let url_env = feed.url_env.as_deref().unwrap_or("CONN_STR");
-        let conn =
-            env::var(url_env).map_err(|_| format!("feed {}: {url_env} is not set", feed.id))?;
-        let source = CouchSource::new(&conn, &feed.selector)
+        // The address and password are read from the environment or from files.
+        let source = CouchSource::connect(&feed.connection, &feed.selector)
             .map_err(|e| format!("feed {}: {e}", feed.id))?
             .limit(feed.batch_size);
         let (mut batches, _task) = source.spawn(since.clone(), 2);

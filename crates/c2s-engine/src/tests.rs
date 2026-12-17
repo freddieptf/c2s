@@ -5,6 +5,7 @@ use std::sync::Mutex as StdMutex;
 use async_trait::async_trait;
 use c2s_core::contract::Inspect;
 use c2s_core::{plan, Column, DocChange};
+use c2s_core::{Connection, Endpoint, SecretRef, TlsFiles};
 use serde_json::json;
 
 use super::*;
@@ -1095,19 +1096,10 @@ fn config_rejects_mistakes() {
         "type: postgres, url_env: PG_URL, schema: c2s",
     );
     match &Config::parse(&postgres).unwrap().sinks[0].kind {
-        SinkKind::Postgres {
-            url_env,
-            schema,
-            ca_file,
-        } => {
-            assert_eq!((url_env.as_str(), schema.as_str()), ("PG_URL", "c2s"));
-            assert_eq!(ca_file, &None);
+        SinkKind::Postgres { connection, schema } => {
+            assert_eq!(schema, "c2s");
+            assert_eq!(connection.endpoint.url, SecretRef::Env("PG_URL".into()));
         }
-        other => panic!("{other:?}"),
-    }
-    let with_ca = postgres.replace("schema: c2s", "ca_file: ca.pem");
-    match &Config::parse(&with_ca).unwrap().sinks[0].kind {
-        SinkKind::Postgres { ca_file, .. } => assert_eq!(ca_file.as_deref(), Some("ca.pem")),
         other => panic!("{other:?}"),
     }
     let on_sqlite = yaml(":memory:", &[]).replace("path: a.db", "path: a.db, ca_file: ca.pem");
@@ -1671,7 +1663,10 @@ async fn feeds_with_one_shape_fill_the_same_tables() {
     assert_eq!(config.sources.len(), 1);
     assert_eq!(config.sources[0].feeds, ["primary", "secondary"]);
     assert_eq!(config.feeds[1].selector, config.feeds[0].selector);
-    assert_eq!(config.feeds[1].url_env.as_deref(), Some("SECONDARY_URL"));
+    assert_eq!(
+        config.feeds[1].connection.endpoint.url,
+        SecretRef::Env("SECONDARY_URL".into())
+    );
 
     let h = Harness::with(Engine::open(config).await.unwrap()).await;
     // The same document id exists in both databases.
@@ -2126,4 +2121,129 @@ fn duckdb_sinks_are_checked() {
     assert!(with(&twice).unwrap_err().contains("another duckdb sink"));
     let url = "  - {id: d, type: duckdb, url_env: X}\n";
     assert!(with(url).unwrap_err().contains("takes only `path`"));
+}
+
+/// The sink named `d`, with the given keys, in an otherwise valid config.
+fn sink_with(keys: &str) -> Result<Config, String> {
+    let sink = format!("  - {{id: d, type: postgres, {keys}}}\n");
+    Config::parse(&yaml("s.db", &[ITEMS]).replace("sinks:\n", &format!("sinks:\n{sink}")))
+}
+
+fn postgres_connection(keys: &str) -> Connection {
+    match sink_with(keys).unwrap().sinks.remove(0).kind {
+        SinkKind::Postgres { connection, .. } => connection,
+        other => panic!("{other:?}"),
+    }
+}
+
+#[test]
+fn a_connection_is_named_by_variables_or_files() {
+    let by_env = postgres_connection("url_env: PG_URL");
+    assert_eq!(by_env.endpoint.url, SecretRef::Env("PG_URL".into()));
+    assert_eq!(by_env.endpoint.password, None);
+    assert_eq!(by_env.tls, TlsFiles::default());
+
+    let kept_apart = postgres_connection(
+        "url_file: /run/secrets/url, user_env: PG_USER, password_file: /run/secrets/pw, \
+         ca_file: ca.pem, client_cert_file: c.pem, client_key_file: k.pem",
+    );
+    assert_eq!(
+        kept_apart.endpoint,
+        Endpoint {
+            url: SecretRef::File("/run/secrets/url".into()),
+            user: Some(SecretRef::Env("PG_USER".into())),
+            password: Some(SecretRef::File("/run/secrets/pw".into())),
+        }
+    );
+    assert_eq!(kept_apart.tls.ca_file.as_deref(), Some("ca.pem"));
+    assert_eq!(kept_apart.tls.client_key_file.as_deref(), Some("k.pem"));
+}
+
+#[test]
+fn a_connection_is_checked() {
+    let refused = |keys: &str, why: &str| {
+        let error = sink_with(keys).unwrap_err();
+        assert!(error.contains(why), "{keys}: {error}");
+    };
+    refused("schema: x", "needs `url_env` or `url_file`");
+    refused(
+        "url_env: A, url_file: b",
+        "`url_env` or `url_file`, not both",
+    );
+    refused(
+        "url_env: A, password_env: B, password_file: c",
+        "`password_env` or `password_file`",
+    );
+    refused(
+        "url_env: A, user_env: B, user_file: c",
+        "`user_env` or `user_file`",
+    );
+    refused("url_env: A, client_cert_file: c.pem", "go together");
+    refused("url_env: A, client_key_file: k.pem", "go together");
+    refused("url_env: A, path: x", "does not take `path`");
+    // A key that nothing reads is not ignored.
+    let sqlite = yaml("s.db", &[ITEMS]).replace("path: a.db", "path: a.db, password_file: p");
+    assert!(Config::parse(&sqlite)
+        .unwrap_err()
+        .contains("takes only `path`"));
+}
+
+/// Two feeds, the second like the first, each given extra connection keys.
+fn feeds_with(first: &str, second: &str) -> Result<Config, String> {
+    // One key to a line in the first feed, which is written as a block.
+    let first = first.replace(", ", "\n    ");
+    Config::parse(&format!(
+        r#"
+feeds:
+  - id: primary
+    {first}
+    selector: '{{"selector": {{"type": "item"}}}}'
+    fields:
+      - {{name: id, expr: "doc->>'_id'", type: text}}
+  - {{id: secondary, like: primary, {second}}}
+sinks:
+  - {{id: a, type: sqlite, path: a.db}}
+views:
+  - {{name: rows, from: primary, key: [feed, id], sinks: [a]}}
+"#
+    ))
+}
+
+#[test]
+fn a_feed_names_its_connection_the_same_way() {
+    // Without an address, `CONN_STR` is read.
+    let config = feeds_with("url_env: PRIMARY_URL", "url_env: SECONDARY_URL").unwrap();
+    let url = |n: usize| config.feeds[n].connection.endpoint.url.clone();
+    assert_eq!(url(0), SecretRef::Env("PRIMARY_URL".into()));
+    assert_eq!(url(1), SecretRef::Env("SECONDARY_URL".into()));
+    let config = feeds_with("batch_size: 5", "batch_size: 6").unwrap();
+    assert_eq!(
+        config.feeds[1].connection.endpoint.url,
+        SecretRef::Env("CONN_STR".into())
+    );
+
+    let config = feeds_with(
+        "url_file: /run/secrets/couch, password_file: /run/secrets/pw, ca_file: ca.pem",
+        "url_env: SECONDARY_URL, user_env: SECONDARY_USER",
+    )
+    .unwrap();
+    let (first, second) = (&config.feeds[0].connection, &config.feeds[1].connection);
+    assert_eq!(
+        first.endpoint.url,
+        SecretRef::File("/run/secrets/couch".into())
+    );
+    assert_eq!(
+        first.endpoint.password,
+        Some(SecretRef::File("/run/secrets/pw".into()))
+    );
+    assert_eq!(first.tls.ca_file.as_deref(), Some("ca.pem"));
+    assert_eq!(
+        second.endpoint.user,
+        Some(SecretRef::Env("SECONDARY_USER".into()))
+    );
+
+    let error = feeds_with("url_env: A, url_file: b", "url_env: B").unwrap_err();
+    assert!(error.contains("not both"), "{error}");
+    let error = feeds_with("url_env: A", "url_env: B, client_cert_file: c.pem").unwrap_err();
+    assert!(error.contains("go together"), "{error}");
 }

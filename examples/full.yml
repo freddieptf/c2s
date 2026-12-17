@@ -1,4 +1,6 @@
 # Copy to stream.yml and edit. Run: CONN_STR=<couchdb url> PG_URL=<postgres url> c2s stream.yml
+# Addresses and passwords are never written here: each is read from an
+# environment variable (url_env) or from a file (url_file, password_file, ...).
 # Every key is described in docs/config.md.
 
 # Where the engine keeps its own state (one projected row per document,
@@ -12,6 +14,9 @@ sinks:
   - id: warehouse
     type: postgres
     url_env: PG_URL # the connection string is read from this variable
+    # Or keep the password apart, in a file that is read again after a failure:
+    # url_file: /run/secrets/pg_url      # postgres://app@host/db, without the password
+    # password_file: /run/secrets/pg_password
     schema: c2s # default: public
     # ca_file: ca.pem # extra certificates to trust, for a private authority
 
@@ -20,6 +25,8 @@ sinks:
 feeds:
   - id: primary
     url_env: CONN_STR # the CouchDB address is read from this variable (default CONN_STR)
+    # Or: url_file, user_env / user_file, password_env / password_file,
+    # and for https with a private authority: ca_file, client_cert_file, client_key_file.
     # Body of the _changes request, as JSON.
     selector: |
       { "selector": { "_id": { "$gt": null } } }

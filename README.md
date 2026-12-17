@@ -23,7 +23,24 @@ Each view becomes a table with the view's name. A sink keeps its own position, s
 CONN_STR=https://user:pass@couch.example/db PG_URL=postgres://... c2s [stream.yml] [--reprocess <feed>]...
 ```
 
-Credentials are sent as basic auth and never logged. Keep passwords out of `stream.yml`; a Postgres sink reads its URL from the variable named by `url_env`.
+Credentials are sent as basic auth and never logged. Passwords are not written in `stream.yml`. It names the environment variable or the file that holds each address and password, and a file is read again after a failure, so a rotated password is picked up. See [Connections](#connections).
+
+## Connections
+
+The address of a server, and the credentials for it, are never written in the config. Each feed and each Postgres sink names where to read them. Every key can be given as an environment variable (`_env`) or as a file (`_file`), but not both.
+
+| Key | Meaning |
+|---|---|
+| `url_env`, `url_file` | The address, such as `https://couch.example/db` or `postgres://host/db`. It may include the user and password, as `https://user:pass@couch.example/db`. Required for a Postgres sink. For a feed the default is `url_env: CONN_STR`. |
+| `user_env`, `user_file` | The user, when it is not in the address. |
+| `password_env`, `password_file` | The password, when it is not in the address. |
+| `ca_file` | A PEM file of certificates to trust besides the system's, for a server with a private certificate authority. |
+| `client_cert_file`, `client_key_file` | A PEM certificate and its private key, for a server that asks the client for one. Give both. |
+
+- **Rotation.** The address, credentials and certificates are read again each time a connection is opened, which for CouchDB is after every failed request and for Postgres is when the connection is lost. Change the file, and the next retry uses it. An environment variable cannot change while the process runs, so use files if you need this.
+- A `like` feed takes its own connection keys.
+
+For least privilege, give c2s a CouchDB user that can only read the databases it follows, and a Postgres role that can only create and write in its own schema.
 
 ## Config
 

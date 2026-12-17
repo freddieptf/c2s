@@ -18,11 +18,8 @@ The examples are in [`examples/`](../examples). Copy one to `stream.yml` (ignore
 | `id` | Name used by `views[].sinks`. |
 | `type` | `sqlite`, `duckdb` or `postgres`. |
 | `path` | `sqlite` and `duckdb` only. File to write. Two `duckdb` sinks cannot share one. |
-| `url_env` | `postgres` only. Name of the environment variable holding the connection URL. |
 | `schema` | `postgres` only. Default `public`. |
-| `ca_file` | `postgres` only. PEM file of certificates to trust besides the system's, for a server with a private certificate authority. |
-
-A Postgres sink uses TLS when the server offers it, and then its certificate has to be trusted, by the system or by `ca_file`. Put `sslmode=disable` in the URL to switch TLS off, or `sslmode=require` to refuse a server that has none. A lost connection is opened again by the next delivery.
+| connection keys | `postgres` only, and required there. See [Connections](../README.md#connections). |
 
 **`feeds[]`** — one stream of changes from one CouchDB database
 
@@ -30,7 +27,7 @@ A Postgres sink uses TLS when the server offers it, and then its certificate has
 |---|---|
 | `id` | Feed name. Its position in the stream is stored under this name. |
 | `selector` | JSON body of the `_changes` request, `{"selector": {...}}`. c2s adds `{"_deleted": true}` as an alternative, because a deleted document keeps no fields for a selector to match. |
-| `url_env` | Name of the environment variable holding the CouchDB address. Default `CONN_STR`. |
+| connection keys | Where the CouchDB address and credentials come from. See [Connections](../README.md#connections). The address is read from `CONN_STR` when none is given. |
 | `batch_size` | Changes asked of CouchDB at a time, 1 to 50000. Default 1000. Larger batches mean fewer round trips and more memory. A `like` feed takes its original's value unless it sets its own. |
 | `sources[]` | The types of documents the feed carries. |
 | `fields[]` | Shorthand for a single source named like the feed, with no `where`. Give `fields` or `sources`, not both. |

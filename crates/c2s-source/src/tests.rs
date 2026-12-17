@@ -407,3 +407,210 @@ async fn stops_when_the_consumer_goes_away() {
         .unwrap()
         .unwrap();
 }
+
+// ---- where the address and credentials come from ----
+
+use c2s_core::{Connection, Endpoint, SecretRef, TlsFiles};
+
+/// A file that only its owner can read, removed with the value.
+struct Private(std::path::PathBuf);
+
+impl Private {
+    fn new(name: &str, text: &str) -> Self {
+        use std::os::unix::fs::PermissionsExt;
+        let path = std::env::temp_dir().join(format!("c2s-source-{}-{name}", std::process::id()));
+        std::fs::write(&path, text).unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+        Private(path)
+    }
+
+    fn set(&self, text: &str) {
+        std::fs::write(&self.0, text).unwrap();
+    }
+
+    fn secret(&self) -> SecretRef {
+        SecretRef::File(self.0.to_string_lossy().into_owned())
+    }
+}
+
+impl Drop for Private {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
+    }
+}
+
+fn connection(url: &Private, user: Option<&Private>, password: Option<&Private>) -> Connection {
+    Connection {
+        endpoint: Endpoint {
+            url: url.secret(),
+            user: user.map(Private::secret),
+            password: password.map(Private::secret),
+        },
+        tls: TlsFiles::default(),
+    }
+}
+
+fn basic(user: &str, password: &str) -> Option<String> {
+    let encoded = base64::engine::general_purpose::STANDARD.encode(format!("{user}:{password}"));
+    Some(format!("Basic {encoded}"))
+}
+
+#[tokio::test]
+async fn credentials_can_be_kept_apart_from_the_address() {
+    let couch = FakeCouch::start().await;
+    let url = Private::new("apart-url", &couch.url(""));
+    let user = Private::new("apart-user", "admin\n");
+    let password = Private::new("apart-password", "s3cret\n");
+    let source = CouchSource::connect(&connection(&url, Some(&user), Some(&password)), "{}");
+    source.unwrap().changes("0").await.unwrap();
+    assert_eq!(couch.requests()[0].authorization, basic("admin", "s3cret"));
+
+    // The user may stay in the address, with only the password kept apart.
+    url.set(&couch.url("admin@"));
+    let source = CouchSource::connect(&connection(&url, None, Some(&password)), "{}");
+    source.unwrap().changes("0").await.unwrap();
+    assert_eq!(couch.requests()[1].authorization, basic("admin", "s3cret"));
+}
+
+#[tokio::test]
+async fn credentials_given_two_ways_are_refused() {
+    let couch = FakeCouch::start().await;
+    let password = Private::new("twice-password", "s3cret");
+    let user = Private::new("twice-user", "admin");
+    let url = Private::new("twice-url", &couch.url("admin:other@"));
+    let both = connection(&url, None, Some(&password));
+    let error = CouchSource::connect(&both, "{}").unwrap_err().to_string();
+    assert!(error.contains("has a password, and so does"), "{error}");
+
+    url.set(&couch.url("admin@"));
+    let error = CouchSource::connect(&connection(&url, Some(&user), None), "{}");
+    assert!(error.unwrap_err().to_string().contains("has a user"));
+
+    url.set(&couch.url(""));
+    let alone = connection(&url, None, Some(&password));
+    let error = CouchSource::connect(&alone, "{}").unwrap_err().to_string();
+    assert!(error.contains("a password needs a user"), "{error}");
+}
+
+#[tokio::test]
+async fn a_rotated_password_is_used_after_a_failed_request() {
+    let couch = FakeCouch::start().await;
+    couch.reply(401, json!({"error": "unauthorized", "reason": "no"}));
+    let url = Private::new("rotate-url", &couch.url(""));
+    let user = Private::new("rotate-user", "admin");
+    let password = Private::new("rotate-password", "old");
+    let source = CouchSource::connect(&connection(&url, Some(&user), Some(&password)), "{}")
+        .unwrap()
+        .timing(Timing {
+            retry_initial: Duration::from_millis(300),
+            ..fast()
+        });
+    let (_batches, task) = source.spawn("0".into(), 1);
+    couch.requests_at_least(1).await;
+    password.set("new\n");
+
+    let requests = couch.requests_at_least(2).await;
+    task.abort();
+    assert_eq!(requests[0].authorization, basic("admin", "old"));
+    assert_eq!(requests[1].authorization, basic("admin", "new"));
+}
+
+#[tokio::test]
+async fn a_new_address_is_used_after_a_failed_request() {
+    let (first, second) = (FakeCouch::start().await, FakeCouch::start().await);
+    first.reply(503, json!({"error": "unavailable"}));
+    let url = Private::new("move-url", &first.url(""));
+    let source = CouchSource::connect(&connection(&url, None, None), "{}")
+        .unwrap()
+        .timing(Timing {
+            retry_initial: Duration::from_millis(300),
+            ..fast()
+        });
+    let (_batches, task) = source.spawn("0".into(), 1);
+    first.requests_at_least(1).await;
+    url.set(&second.url(""));
+
+    let requests = second.requests_at_least(1).await;
+    task.abort();
+    assert_eq!(requests.len(), 1);
+}
+
+#[tokio::test]
+async fn a_connection_that_cannot_be_read_again_keeps_the_old_one() {
+    let couch = FakeCouch::start().await;
+    couch.reply(503, json!({"error": "unavailable"}));
+    let url = Private::new("keep-url", &couch.url(""));
+    let source = CouchSource::connect(&connection(&url, None, None), "{}")
+        .unwrap()
+        .timing(fast());
+    drop(url);
+    let (_batches, task) = source.spawn("0".into(), 1);
+    let requests = couch.requests_at_least(2).await;
+    task.abort();
+    assert!(requests.len() >= 2);
+}
+
+#[tokio::test]
+async fn certificates_that_cannot_be_used_are_named_without_their_content() {
+    let couch = FakeCouch::start().await;
+    let url = Private::new("tls-url", &couch.url(""));
+    let junk = Private::new("tls-junk", "not a certificate, canary-content");
+    let mut with = connection(&url, None, None);
+    with.tls.ca_file = Some(junk.0.to_string_lossy().into_owned());
+    let error = CouchSource::connect(&with, "{}").unwrap_err().to_string();
+    assert!(error.contains("not a PEM certificate"), "{error}");
+    assert!(!error.contains("canary-content"));
+
+    with.tls.ca_file = Some("/no/such/ca.pem".into());
+    let error = CouchSource::connect(&with, "{}").unwrap_err().to_string();
+    assert!(error.contains("cannot read /no/such/ca.pem"), "{error}");
+}
+
+// ---- a password never shows ----
+
+const CANARY: &str = "canary-9f3a7c1e";
+
+/// Everything a failure can print, and the source itself.
+fn shown(error: &SourceError, source: &CouchSource) -> String {
+    format!("{error} {error:?} {source:?}")
+}
+
+#[tokio::test]
+async fn a_password_is_not_shown_by_any_failure() {
+    // Refused connection.
+    let refused = CouchSource::new(&format!("http://me:{CANARY}@127.0.0.1:1/db"), "{}")
+        .unwrap()
+        .timing(fast());
+    let error = refused.changes("0").await.unwrap_err();
+    assert!(!shown(&error, &refused).contains(CANARY), "refused");
+
+    // An answer that refuses the password, and one that is nonsense.
+    let couch = FakeCouch::start().await;
+    couch.reply(
+        401,
+        json!({"error": "unauthorized", "reason": "bad password"}),
+    );
+    let source = CouchSource::new(&couch.url(&format!("me:{CANARY}@")), "{}").unwrap();
+    let error = source.changes("0").await.unwrap_err();
+    assert!(!shown(&error, &source).contains(CANARY), "401");
+    assert!(matches!(error, SourceError::Status { code: 401, .. }));
+
+    // Addresses that cannot be used.
+    for bad in [
+        format!("http://me:{CANARY}@:80/db"),
+        format!("http://me:{CANARY}@host:notaport/db"),
+        format!("mailto:me:{CANARY}@host"),
+        format!("http://me:{CANARY}@host"),
+        format!("not a url {CANARY}"),
+    ] {
+        if let Err(error) = CouchSource::new(&bad, "{}") {
+            assert!(!error.to_string().contains(CANARY), "{bad}: {error}");
+        }
+    }
+
+    // Credentials kept apart.
+    let url = Private::new("canary-url", &format!("http://me:{CANARY}@127.0.0.1:1/db"));
+    let password = Private::new("canary-password", CANARY);
+    let error = CouchSource::connect(&connection(&url, None, Some(&password)), "{}");
+    assert!(!error.unwrap_err().to_string().contains(CANARY));
+}

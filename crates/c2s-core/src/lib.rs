@@ -9,6 +9,9 @@
 //! crash, say) is applied once.
 
 pub mod contract;
+pub mod secret;
+
+pub use secret::{Connection, Endpoint, Resolved, Secret, SecretRef, TlsFiles};
 
 /// One changed document, as the source delivers it.
 #[derive(Clone, Debug, PartialEq)]

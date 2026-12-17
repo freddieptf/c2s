@@ -7,12 +7,15 @@
 //! certificate must be trusted: by the system, or by a file of extra
 //! certificates. `sslmode=disable` in the URL turns TLS off and
 //! `sslmode=require` refuses a server without it. A lost connection is opened
-//! again by the next call.
+//! again by the next call, reading the address and credentials again, so a
+//! rotated password is picked up.
 
 use std::str::FromStr;
 
 use async_trait::async_trait;
-use c2s_core::{plan, quote_ident, Change, ColumnType, Sink, SinkError, Value, ViewSchema};
+use c2s_core::{
+    plan, quote_ident, Change, ColumnType, Connection, Sink, SinkError, TlsFiles, Value, ViewSchema,
+};
 use futures::future::try_join_all;
 use postgres_native_tls::MakeTlsConnector;
 use tokio::sync::{Mutex, MutexGuard};
@@ -25,8 +28,7 @@ const SETUP_LOCK: i64 = 0x6332_7371;
 pub struct PostgresSink {
     client: Mutex<Client>,
     schema: String,
-    config: tokio_postgres::Config,
-    tls: MakeTlsConnector,
+    connection: Connection,
 }
 
 fn backend(error: tokio_postgres::Error) -> SinkError {
@@ -46,12 +48,62 @@ fn backend(error: tokio_postgres::Error) -> SinkError {
     }
 }
 
-/// Connects, and keeps the connection going in the background.
-async fn open(
-    config: &tokio_postgres::Config,
-    tls: &MakeTlsConnector,
-) -> Result<Client, SinkError> {
-    let (client, connection) = config.connect(tls.clone()).await.map_err(backend)?;
+/// The settings for a connection, read from where the connection says. The
+/// user and password may be in the address, or given apart from it, but not
+/// both ways.
+fn settings(connection: &Connection) -> Result<tokio_postgres::Config, SinkError> {
+    let bad = |what: &str| SinkError::Backend(format!("bad connection string: {what}"));
+    let resolved = connection.endpoint.read().map_err(SinkError::Backend)?;
+    let mut config =
+        tokio_postgres::Config::from_str(resolved.url.expose()).map_err(|e| bad(&reason(&e)))?;
+    if let Some(user) = &resolved.user {
+        if config.get_user().is_some() {
+            return Err(bad("the address has a user, and so does the user setting"));
+        }
+        config.user(user.expose());
+    }
+    if let Some(password) = &resolved.password {
+        if config.get_password().is_some() {
+            return Err(bad(
+                "the address has a password, and so does the password setting",
+            ));
+        }
+        config.password(password.expose());
+    }
+    Ok(config)
+}
+
+/// What is wrong with a connection string, without repeating it.
+fn reason(error: &tokio_postgres::Error) -> String {
+    std::error::Error::source(error).map_or_else(|| error.to_string(), |e| e.to_string())
+}
+
+fn tls_connector(tls: &TlsFiles) -> Result<MakeTlsConnector, SinkError> {
+    let fail = |e: String| SinkError::Backend(format!("tls: {e}"));
+    let mut builder = native_tls::TlsConnector::builder();
+    if let Some(pem) = tls.ca().map_err(fail)? {
+        let certificate = native_tls::Certificate::from_pem(&pem)
+            .map_err(|_| fail("`ca_file` is not a PEM certificate".into()))?;
+        builder.add_root_certificate(certificate);
+    }
+    if let Some((cert, key)) = tls.identity().map_err(fail)? {
+        let identity = native_tls::Identity::from_pkcs8(&cert, &key)
+            .map_err(|_| fail("the client certificate and key are not usable PEM".into()))?;
+        builder.identity(identity);
+    }
+    let connector = builder
+        .build()
+        .map_err(|e| fail(format!("cannot set up TLS: {e}")))?;
+    Ok(MakeTlsConnector::new(connector))
+}
+
+/// Connects, and keeps the connection going in the background. The address,
+/// the credentials and the certificates are read again every time, so that
+/// rotated ones are used.
+async fn open(connection: &Connection) -> Result<Client, SinkError> {
+    let config = settings(connection)?;
+    let tls = tls_connector(&connection.tls)?;
+    let (client, connection) = config.connect(tls).await.map_err(backend)?;
     tokio::spawn(async move {
         if let Err(error) = connection.await {
             log::error!("postgres connection lost: {error}");
@@ -60,36 +112,16 @@ async fn open(
     Ok(client)
 }
 
-fn tls_connector(ca_file: Option<&str>) -> Result<MakeTlsConnector, SinkError> {
-    let fail = |what: &str, e: &dyn std::fmt::Display| SinkError::Backend(format!("{what}: {e}"));
-    let mut builder = native_tls::TlsConnector::builder();
-    if let Some(path) = ca_file {
-        let pem = std::fs::read(path).map_err(|e| fail(&format!("cannot read {path}"), &e))?;
-        let certificate = native_tls::Certificate::from_pem(&pem)
-            .map_err(|e| fail(&format!("{path} is not a PEM certificate"), &e))?;
-        builder.add_root_certificate(certificate);
-    }
-    let connector = builder.build().map_err(|e| fail("cannot set up TLS", &e))?;
-    Ok(MakeTlsConnector::new(connector))
-}
-
 impl PostgresSink {
-    /// `url` is a connection string such as `postgres://user:pass@host/db`.
-    /// Tables go in `schema`, which is created if needed. `ca_file` is a PEM
-    /// file of certificates to trust besides the system's.
-    pub async fn connect(
-        url: &str,
-        schema: &str,
-        ca_file: Option<&str>,
-    ) -> Result<Self, SinkError> {
-        let config = tokio_postgres::Config::from_str(url)
-            .map_err(|e| SinkError::Backend(format!("bad connection string: {e}")))?;
-        let tls = tls_connector(ca_file)?;
+    /// `connection` says where the connection string comes from, such as
+    /// `postgres://user:pass@host/db`, and optionally the credentials apart
+    /// from it, and certificates. Tables go in `schema`, which is created if
+    /// needed.
+    pub async fn connect(connection: Connection, schema: &str) -> Result<Self, SinkError> {
         let sink = Self {
-            client: Mutex::new(open(&config, &tls).await?),
+            client: Mutex::new(open(&connection).await?),
             schema: schema.to_string(),
-            config,
-            tls,
+            connection,
         };
         let setup = format!(
             "BEGIN; SELECT pg_advisory_xact_lock({SETUP_LOCK});
@@ -111,7 +143,7 @@ impl PostgresSink {
     async fn client(&self) -> Result<MutexGuard<'_, Client>, SinkError> {
         let mut client = self.client.lock().await;
         if client.is_closed() {
-            *client = open(&self.config, &self.tls).await?;
+            *client = open(&self.connection).await?;
             log::info!("postgres connection opened again");
         }
         Ok(client)
@@ -395,9 +427,20 @@ mod tests {
 
     /// Set `PG_TEST_URL` (for example `postgres://postgres:test@127.0.0.1:55432/postgres`)
     /// to run these. They are skipped without it.
+    fn from_env() -> Connection {
+        Connection {
+            endpoint: c2s_core::Endpoint {
+                url: c2s_core::SecretRef::Env("PG_TEST_URL".into()),
+                user: None,
+                password: None,
+            },
+            tls: TlsFiles::default(),
+        }
+    }
+
     async fn sink() -> Option<PostgresSink> {
-        let url = std::env::var("PG_TEST_URL").ok()?;
-        Some(PostgresSink::connect(&url, "c2s_test", None).await.unwrap())
+        std::env::var("PG_TEST_URL").ok()?;
+        Some(PostgresSink::connect(from_env(), "c2s_test").await.unwrap())
     }
 
     #[async_trait]
@@ -490,6 +533,220 @@ mod tests {
         let row = [Change::Insert(vec![Value::Text("a".into())])];
         sink.apply(&schema, batch, &row).await.unwrap();
         assert_eq!(sink.position(&view).await.unwrap(), batch);
+    }
+
+    /// A file that only its owner can read, removed with the value.
+    struct Private(std::path::PathBuf);
+
+    impl Private {
+        fn new(name: &str, text: &str) -> Self {
+            use std::os::unix::fs::PermissionsExt;
+            let path = std::env::temp_dir().join(format!("c2s-pg-{}-{name}", std::process::id()));
+            std::fs::write(&path, text).unwrap();
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+            Private(path)
+        }
+
+        fn set(&self, text: &str) {
+            std::fs::write(&self.0, text).unwrap();
+        }
+
+        fn secret(&self) -> c2s_core::SecretRef {
+            c2s_core::SecretRef::File(self.0.to_string_lossy().into_owned())
+        }
+    }
+
+    impl Drop for Private {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_file(&self.0);
+        }
+    }
+
+    /// The test server's address without its user and password, and those two.
+    fn apart() -> Option<(String, String, String)> {
+        let config = tokio_postgres::Config::from_str(&std::env::var("PG_TEST_URL").ok()?).unwrap();
+        let host = match &config.get_hosts()[0] {
+            tokio_postgres::config::Host::Tcp(host) => host.clone(),
+            other => panic!("{other:?}"),
+        };
+        let url = format!(
+            "postgres://{host}:{}/{}",
+            config.get_ports()[0],
+            config.get_dbname().unwrap()
+        );
+        let password = String::from_utf8(config.get_password().unwrap().to_vec()).unwrap();
+        Some((url, config.get_user().unwrap().to_string(), password))
+    }
+
+    fn view_of(name: &str) -> ViewSchema {
+        ViewSchema {
+            name: format!("{name}_{}", std::process::id()),
+            columns: vec![c2s_core::Column {
+                name: "id".into(),
+                ty: ColumnType::Text,
+            }],
+            key: vec!["id".into()],
+        }
+    }
+
+    fn files(url: &Private, user: Option<&Private>, password: Option<&Private>) -> Connection {
+        Connection {
+            endpoint: c2s_core::Endpoint {
+                url: url.secret(),
+                user: user.map(Private::secret),
+                password: password.map(Private::secret),
+            },
+            tls: TlsFiles::default(),
+        }
+    }
+
+    #[tokio::test]
+    async fn credentials_can_be_kept_apart_from_the_address() {
+        let Some((address, user, password)) = apart() else {
+            return;
+        };
+        let url = Private::new("apart-url", &address);
+        let user = Private::new("apart-user", &format!("{user}\n"));
+        let password = Private::new("apart-password", &format!("{password}\n"));
+        let sink = PostgresSink::connect(files(&url, Some(&user), Some(&password)), "c2s_test")
+            .await
+            .unwrap();
+        let schema = view_of("apart");
+        sink.prepare(&schema).await.unwrap();
+        assert_eq!(sink.position(&schema.name).await.unwrap(), 0);
+    }
+
+    /// The password is read again when the connection is opened again, so a
+    /// rotated one is used, and one the server refuses is not shown.
+    #[tokio::test]
+    async fn a_rotated_password_is_used_when_the_connection_is_opened_again() {
+        let Some((address, user, password)) = apart() else {
+            return;
+        };
+        let url = Private::new("rotate-url", &address);
+        let user = Private::new("rotate-user", &user);
+        let secret = Private::new("rotate-password", &password);
+        let sink = PostgresSink::connect(files(&url, Some(&user), Some(&secret)), "c2s_test")
+            .await
+            .unwrap();
+        let schema = view_of("rotate");
+        sink.prepare(&schema).await.unwrap();
+        let row = [Change::Insert(vec![Value::Text("a".into())])];
+
+        // Lose the connection, then offer a wrong password.
+        let pid: i32 = sink
+            .client
+            .lock()
+            .await
+            .query_one("SELECT pg_backend_pid()", &[])
+            .await
+            .unwrap()
+            .get(0);
+        let Some(other) = sink_other().await else {
+            return;
+        };
+        other
+            .client
+            .lock()
+            .await
+            .execute("SELECT pg_terminate_backend($1)", &[&pid])
+            .await
+            .unwrap();
+        while !sink.client.lock().await.is_closed() {
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        secret.set("canary-wrong-password-4c1e");
+        let error = sink.apply(&schema, 1, &row).await.unwrap_err().to_string();
+        assert!(error.contains("password authentication failed"), "{error}");
+        assert!(!error.contains("canary"), "{error}");
+
+        // The right one again, and the next call gets through.
+        secret.set(&password);
+        sink.apply(&schema, 1, &row).await.unwrap();
+        assert_eq!(sink.position(&schema.name).await.unwrap(), 1);
+    }
+
+    async fn sink_other() -> Option<PostgresSink> {
+        sink().await
+    }
+
+    /// Nothing about a password reaches an error, whatever goes wrong.
+    #[tokio::test]
+    async fn a_password_is_not_shown_by_any_failure() {
+        const CANARY: &str = "canary-9f3a7c1e";
+        async fn attempt(url: String, password: Option<&Private>) -> Option<String> {
+            let url = Private::new("canary-url", &url);
+            let connection = files(&url, None, password);
+            let failed = PostgresSink::connect(connection, "c2s_test").await.err();
+            failed.map(|e| format!("{e} {e:?}"))
+        }
+        let password = Private::new("canary-password", CANARY);
+        let cases = [
+            // Nobody there.
+            format!("postgres://me:{CANARY}@127.0.0.1:1/db"),
+            format!("postgres://me:{CANARY}@127.0.0.1:1/db?sslmode=require"),
+            // Not a connection string.
+            format!("postgres://me:{CANARY}@host:notaport/db"),
+            format!("postgres://me:{CANARY}@127.0.0.1/db?sslmode=bogus{CANARY}"),
+            // Passwords with characters that should have been escaped.
+            format!("postgres://me:{CANARY}/x@127.0.0.1:1/db"),
+            format!("postgres://me:{CANARY}@@127.0.0.1:1/db"),
+            format!("postgres://me:{CANARY}#frag@127.0.0.1:1/db"),
+            format!("postgres://me:{CANARY} x@127.0.0.1:1/db"),
+            format!("postgres://me:{CANARY}%zz@127.0.0.1:1/db"),
+            format!("host=127.0.0.1 port=1 user=me password='{CANARY}"),
+            format!("host=127.0.0.1 port=1 user=me password={CANARY} port=x"),
+            format!("not a url {CANARY}"),
+            format!("host=127.0.0.1 port=1 user=me password={CANARY} sslmode=bogus"),
+        ];
+        for url in cases {
+            let error = attempt(url.clone(), None).await.expect("fails");
+            assert!(!error.contains(CANARY), "{url}: {error}");
+        }
+        // A password in two places.
+        let both = format!("postgres://me:{CANARY}@127.0.0.1:1/db");
+        let error = attempt(both, Some(&password)).await.expect("fails");
+        assert!(!error.contains(CANARY), "{error}");
+        assert!(error.contains("so does the password setting"), "{error}");
+    }
+
+    /// Certificates that cannot be used are named, without what is in them.
+    #[tokio::test]
+    async fn certificates_that_cannot_be_used_are_named_without_their_content() {
+        let url = Private::new("tls-url", "postgres://me@127.0.0.1:1/db");
+        let junk = Private::new("tls-junk", "not a certificate, canary-content");
+        let path = junk.0.to_string_lossy().into_owned();
+        let attempt = |tls: TlsFiles| {
+            let mut connection = files(&url, None, None);
+            connection.tls = tls;
+            async move {
+                PostgresSink::connect(connection, "c2s_test")
+                    .await
+                    .err()
+                    .unwrap()
+                    .to_string()
+            }
+        };
+        let ca = TlsFiles {
+            ca_file: Some(path.clone()),
+            ..Default::default()
+        };
+        let error = attempt(ca).await;
+        assert!(error.contains("not a PEM certificate"), "{error}");
+        let client = TlsFiles {
+            client_cert_file: Some(path.clone()),
+            client_key_file: Some(path),
+            ..Default::default()
+        };
+        let error = attempt(client).await;
+        assert!(error.contains("not usable PEM"), "{error}");
+        let missing = TlsFiles {
+            ca_file: Some("/no/such/ca.pem".into()),
+            ..Default::default()
+        };
+        let error = attempt(missing).await;
+        assert!(error.contains("cannot read /no/such/ca.pem"), "{error}");
+        assert!(!error.contains("canary-content"));
     }
 
     /// A restarted process finds the position Postgres kept.

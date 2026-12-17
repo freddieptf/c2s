@@ -2,7 +2,7 @@
 
 use std::collections::HashSet;
 
-use c2s_core::{Column, ColumnType, ViewSchema};
+use c2s_core::{Column, ColumnType, Connection, Endpoint, SecretRef, TlsFiles, ViewSchema};
 use serde::Deserialize;
 use serde_json::json;
 
@@ -21,8 +21,8 @@ pub struct Config {
 #[derive(Clone, Debug)]
 pub struct Feed {
     pub id: String,
-    /// The environment variable holding the CouchDB URL. Default `CONN_STR`.
-    pub url_env: Option<String>,
+    /// Where the CouchDB address and credentials come from.
+    pub connection: Connection,
     /// How many changes to ask CouchDB for at a time. Default 1000.
     pub batch_size: u32,
     pub selector: String,
@@ -64,12 +64,9 @@ pub enum SinkKind {
     DuckDb {
         path: String,
     },
-    /// The connection string is read from the environment variable `url_env`.
     Postgres {
-        url_env: String,
+        connection: Connection,
         schema: String,
-        /// A PEM file of certificates to trust besides the system's.
-        ca_file: Option<String>,
     },
 }
 
@@ -333,6 +330,14 @@ fn default_state() -> String {
 struct RawFeed {
     id: String,
     url_env: Option<String>,
+    url_file: Option<String>,
+    user_env: Option<String>,
+    user_file: Option<String>,
+    password_env: Option<String>,
+    password_file: Option<String>,
+    ca_file: Option<String>,
+    client_cert_file: Option<String>,
+    client_key_file: Option<String>,
     batch_size: Option<u32>,
     /// Takes the selector and sources of another feed.
     like: Option<String>,
@@ -365,9 +370,99 @@ struct RawSink {
     id: String,
     r#type: String,
     path: Option<String>,
-    url_env: Option<String>,
     schema: Option<String>,
+    url_env: Option<String>,
+    url_file: Option<String>,
+    user_env: Option<String>,
+    user_file: Option<String>,
+    password_env: Option<String>,
+    password_file: Option<String>,
     ca_file: Option<String>,
+    client_cert_file: Option<String>,
+    client_key_file: Option<String>,
+}
+
+/// The keys that say how to reach a server, as written.
+#[derive(Default)]
+struct RawConnection {
+    url_env: Option<String>,
+    url_file: Option<String>,
+    user_env: Option<String>,
+    user_file: Option<String>,
+    password_env: Option<String>,
+    password_file: Option<String>,
+    ca_file: Option<String>,
+    client_cert_file: Option<String>,
+    client_key_file: Option<String>,
+}
+
+macro_rules! raw_connection {
+    ($raw:expr) => {
+        RawConnection {
+            url_env: $raw.url_env,
+            url_file: $raw.url_file,
+            user_env: $raw.user_env,
+            user_file: $raw.user_file,
+            password_env: $raw.password_env,
+            password_file: $raw.password_file,
+            ca_file: $raw.ca_file,
+            client_cert_file: $raw.client_cert_file,
+            client_key_file: $raw.client_key_file,
+        }
+    };
+}
+
+/// One secret, named by an environment variable or by a file.
+fn secret_ref(
+    what: &str,
+    env: Option<String>,
+    file: Option<String>,
+) -> Result<Option<SecretRef>, String> {
+    match (env, file) {
+        (Some(_), Some(_)) => Err(format!("give `{what}_env` or `{what}_file`, not both")),
+        (Some(name), None) => Ok(Some(SecretRef::Env(name))),
+        (None, Some(path)) => Ok(Some(SecretRef::File(path))),
+        (None, None) => Ok(None),
+    }
+}
+
+impl RawConnection {
+    /// Whether any key is there.
+    fn is_given(&self) -> bool {
+        let keys = [
+            &self.url_env,
+            &self.url_file,
+            &self.user_env,
+            &self.user_file,
+            &self.password_env,
+            &self.password_file,
+            &self.ca_file,
+            &self.client_cert_file,
+            &self.client_key_file,
+        ];
+        keys.iter().any(|k| k.is_some())
+    }
+
+    /// `default_url` is the environment variable to use when no address is given.
+    fn read(self, default_url: Option<&str>) -> Result<Connection, String> {
+        let url = secret_ref("url", self.url_env, self.url_file)?
+            .or_else(|| default_url.map(|name| SecretRef::Env(name.into())))
+            .ok_or("it needs `url_env` or `url_file`")?;
+        let tls = TlsFiles {
+            ca_file: self.ca_file,
+            client_cert_file: self.client_cert_file,
+            client_key_file: self.client_key_file,
+        };
+        tls.check()?;
+        Ok(Connection {
+            endpoint: Endpoint {
+                url,
+                user: secret_ref("user", self.user_env, self.user_file)?,
+                password: secret_ref("password", self.password_env, self.password_file)?,
+            },
+            tls,
+        })
+    }
 }
 
 #[derive(Deserialize)]
@@ -528,10 +623,13 @@ fn feeds_and_sources(raw: Vec<RawFeed>) -> Result<(Vec<Feed>, Vec<Source>), Stri
                 ))
             }
         }
+        let connection = raw_connection!(f)
+            .read(Some("CONN_STR"))
+            .map_err(|e| format!("feed {}: {e}", f.id))?;
         feeds.push(Feed {
             batch_size: batch_size(&f.id, f.batch_size)?,
             id: f.id,
-            url_env: f.url_env,
+            connection,
             selector,
             sources: ids,
         });
@@ -562,9 +660,12 @@ fn feeds_and_sources(raw: Vec<RawFeed>) -> Result<(Vec<Feed>, Vec<Source>), Stri
             Some(_) => batch_size(&f.id, f.batch_size)?,
             None => inherited,
         };
+        let connection = raw_connection!(f)
+            .read(Some("CONN_STR"))
+            .map_err(|e| format!("feed {}: {e}", f.id))?;
         feeds.push(Feed {
             id: f.id,
-            url_env: f.url_env,
+            connection,
             batch_size,
             selector,
             sources: ids,
@@ -620,35 +721,40 @@ fn column_type(name: &str) -> Result<ColumnType, String> {
 }
 
 fn sink(raw: RawSink) -> Result<SinkConfig, String> {
-    let fail = |m: &str| Err(format!("sink {}: {m}", raw.id));
+    let connection = raw_connection!(raw);
+    let (id, schema) = (raw.id, raw.schema);
+    let fail = |m: &str| Err(format!("sink {id}: {m}"));
     let kind = match raw.r#type.as_str() {
-        "sqlite" => match (&raw.path, &raw.url_env, &raw.schema, &raw.ca_file) {
-            (Some(path), None, None, None) => SinkKind::Sqlite { path: path.clone() },
-            _ => return fail("a sqlite sink takes only `path`"),
-        },
-        "duckdb" => match (&raw.path, &raw.url_env, &raw.schema, &raw.ca_file) {
-            (Some(path), None, None, None) => SinkKind::DuckDb { path: path.clone() },
-            _ => return fail("a duckdb sink takes only `path`"),
-        },
-        "postgres" => match (&raw.path, &raw.url_env) {
-            (None, Some(url_env)) => SinkKind::Postgres {
-                url_env: url_env.clone(),
-                schema: raw.schema.clone().unwrap_or_else(|| "public".into()),
-                ca_file: raw.ca_file.clone(),
-            },
-            _ => {
-                return fail(
-                    "a postgres sink takes `url_env`, and optionally `schema` and `ca_file`",
-                )
+        "sqlite" | "duckdb" => {
+            let Some(path) = raw
+                .path
+                .filter(|_| schema.is_none() && !connection.is_given())
+            else {
+                return fail(&format!("a {} sink takes only `path`", raw.r#type));
+            };
+            match raw.r#type.as_str() {
+                "sqlite" => SinkKind::Sqlite { path },
+                _ => SinkKind::DuckDb { path },
             }
-        },
+        }
+        "postgres" => {
+            if raw.path.is_some() {
+                return fail("a postgres sink does not take `path`");
+            }
+            SinkKind::Postgres {
+                connection: connection
+                    .read(None)
+                    .map_err(|e| format!("sink {id}: {e}"))?,
+                schema: schema.unwrap_or_else(|| "public".into()),
+            }
+        }
         other => {
             return fail(&format!(
                 "unknown type {other:?}, expected sqlite, duckdb or postgres"
             ))
         }
     };
-    Ok(SinkConfig { id: raw.id, kind })
+    Ok(SinkConfig { id, kind })
 }
 
 /// A DuckDB file must not be opened twice at once by one process.
