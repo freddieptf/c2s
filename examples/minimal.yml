@@ -1,0 +1,19 @@
+# The smallest useful config: one database, one kind of document, one table.
+# Run: CONN_STR=http://user:pass@localhost:5984/mydb c2s minimal.yml
+state: c2s-state.sqlite
+
+sinks:
+  - {id: local, type: sqlite, path: out.sqlite}
+
+feeds:
+  - id: main
+    selector: '{ "selector": { "_id": { "$gt": null } } }'
+    sources:
+      - id: item
+        where: doc->>'type' = 'item'
+        fields:
+          - {name: id, expr: "doc->>'_id'", type: text}
+          - {name: label, expr: "doc->>'label'", type: text}
+
+views:
+  - {name: item, from: item, key: [id]}

@@ -50,7 +50,7 @@ For least privilege, give c2s a CouchDB user that can only read the databases it
 
 ## Config
 
-Copy [`examples/full.yml`](examples/full.yml) to `stream.yml` (ignored by git) and edit it. [`docs/config.md`](docs/config.md) describes every key, joins and aggregates, and which changes can be made once state exists.
+Copy an example from [`examples/`](examples) to `stream.yml` (ignored by git) and edit it. [`full.yml`](examples/full.yml) shows every kind of key. The others are short and each shows one thing: [`minimal.yml`](examples/minimal.yml), [`aggregates.yml`](examples/aggregates.yml), [`join.yml`](examples/join.yml), [`two-databases.yml`](examples/two-databases.yml), [`postgres-and-duckdb.yml`](examples/postgres-and-duckdb.yml) and [`secure-connections.yml`](examples/secure-connections.yml). [`docs/config.md`](docs/config.md) describes every key, joins and aggregates, and which changes can be made once state exists.
 
 ## Limits
 

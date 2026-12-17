@@ -1108,6 +1108,29 @@ fn config_rejects_mistakes() {
     assert!(Config::parse(&on_sqlite).is_err());
 }
 
+/// Every example in `examples/` is a config that is accepted.
+#[tokio::test]
+async fn every_example_config_is_valid() {
+    let dir = concat!(env!("CARGO_MANIFEST_DIR"), "/../../examples");
+    let mut found = 0;
+    for entry in std::fs::read_dir(dir).unwrap() {
+        let path = entry.unwrap().path();
+        if path.extension().is_some_and(|e| e == "yml") {
+            let text = std::fs::read_to_string(&path).unwrap();
+            let config =
+                Config::parse(&text).unwrap_or_else(|error| panic!("{}: {error}", path.display()));
+            // The views also have to run, which opening the state checks.
+            let text = text.replace("state: c2s-state.sqlite", "state: \":memory:\"");
+            if let Err(error) = Engine::open(Config::parse(&text).unwrap()).await {
+                panic!("{}: {error}", path.display());
+            }
+            assert!(!config.views.is_empty());
+            found += 1;
+        }
+    }
+    assert!(found >= 6, "{found}");
+}
+
 #[test]
 fn the_example_config_is_valid() {
     let text = std::fs::read_to_string(concat!(

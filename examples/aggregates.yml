@@ -1,0 +1,44 @@
+# Totals that stay current as documents change. Each edit or delete adjusts
+# the group it left and the group it joined; nothing is recounted.
+# Run: CONN_STR=<couchdb url> c2s aggregates.yml
+state: c2s-state.sqlite
+
+sinks:
+  - {id: local, type: sqlite, path: out.sqlite}
+
+feeds:
+  - id: main
+    selector: '{ "selector": { "_id": { "$gt": null } } }'
+    sources:
+      - id: order
+        where: doc->>'type' = 'order'
+        fields:
+          - {name: id, expr: "doc->>'_id'", type: text}
+          - {name: customer_id, expr: "doc->>'customer_id'", type: text}
+          - {name: region, expr: "doc->>'region'", type: text}
+          - {name: status, expr: "doc->>'status'", type: text}
+          - {name: total, expr: "doc->>'total'", type: real}
+          - {name: placed, expr: "doc->>'placed'", type: timestamp}
+
+views:
+  # Orders and money per region.
+  - name: orders_by_region
+    from: order
+    group_by:
+      - {name: region, expr: region}
+    aggregates:
+      - {name: orders, count: id}
+      - {name: revenue, sum: total}
+      - {name: average_order, avg: total}
+      - {name: customers, count_distinct: customer_id}
+
+  # Per month, with a count that only looks at some documents.
+  - name: orders_by_month
+    from: order
+    group_by:
+      - {name: month, expr: "strftime('%Y-%m', placed)"}
+    aggregates:
+      - {name: orders, count: id}
+      - {name: cancelled, count: id, where: "status = 'cancelled'"}
+      - {name: first_order, min: placed, type: timestamp}
+      - {name: last_order, max: placed, type: timestamp}

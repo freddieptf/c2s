@@ -1,0 +1,38 @@
+# One copy of the data in three places. Each sink reads at its own pace, so
+# one that is down does not hold up the others.
+# Postgres: PG_URL=postgres://app@host/db  PG_PASSWORD_FILE=/run/secrets/pg
+# DuckDB is built with: cargo build --release --features duckdb
+# Run: CONN_STR=<couchdb url> PG_URL=<postgres url> c2s postgres-and-duckdb.yml
+state: c2s-state.sqlite
+
+sinks:
+  - {id: local, type: sqlite, path: out.sqlite}
+  - id: warehouse
+    type: postgres
+    url_env: PG_URL
+    schema: c2s
+  - {id: analytics, type: duckdb, path: out.duckdb}
+
+feeds:
+  - id: main
+    selector: '{ "selector": { "_id": { "$gt": null } } }'
+    sources:
+      - id: event
+        where: doc->>'type' = 'event'
+        fields:
+          - {name: id, expr: "doc->>'_id'", type: text}
+          - {name: kind, expr: "doc->>'kind'", type: text}
+          - {name: at, expr: "doc->>'at'", type: timestamp}
+
+views:
+  # Rows go to the database that serves the application.
+  - {name: event, from: event, key: [id], sinks: [warehouse]}
+  # Totals go to the others.
+  - name: events_by_day
+    from: event
+    sinks: [local, analytics]
+    group_by:
+      - {name: day, expr: "date(at)"}
+      - {name: kind, expr: kind}
+    aggregates:
+      - {name: events, count: id}

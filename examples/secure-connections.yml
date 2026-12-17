@@ -1,0 +1,32 @@
+# Passwords and addresses kept out of the config, and out of logs. Files are
+# read again after a failed request, so a rotated password is picked up
+# without a restart. See "Connections" in the README.
+# Run: c2s secure-connections.yml
+state: c2s-state.sqlite
+
+sinks:
+  - id: warehouse
+    type: postgres
+    url_file: /run/secrets/pg_url # postgres://app@host/db, no password in it
+    password_file: /run/secrets/pg_password
+    ca_file: /etc/ssl/private-ca.pem # for a server with a private authority
+    schema: c2s
+
+feeds:
+  - id: main
+    url_file: /run/secrets/couch_url # https://couch.example.org/mydb
+    user_file: /run/secrets/couch_user
+    password_file: /run/secrets/couch_password
+    ca_file: /etc/ssl/private-ca.pem
+    client_cert_file: /etc/ssl/client.pem # if the server asks for one
+    client_key_file: /etc/ssl/client-key.pem
+    selector: '{ "selector": { "_id": { "$gt": null } } }'
+    sources:
+      - id: item
+        where: doc->>'type' = 'item'
+        fields:
+          - {name: id, expr: "doc->>'_id'", type: text}
+          - {name: label, expr: "doc->>'label'", type: text}
+
+views:
+  - {name: item, from: item, key: [id]}

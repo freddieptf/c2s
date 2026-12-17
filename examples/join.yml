@@ -1,0 +1,42 @@
+# Two kinds of document put side by side, and totals over the result.
+# Renaming a customer updates every one of their orders in the output.
+# Run: CONN_STR=<couchdb url> c2s join.yml
+state: c2s-state.sqlite
+
+sinks:
+  - {id: local, type: sqlite, path: out.sqlite}
+
+feeds:
+  - id: main
+    selector: '{ "selector": { "_id": { "$gt": null } } }'
+    sources:
+      - id: order
+        where: doc->>'type' = 'order'
+        fields:
+          - {name: id, expr: "doc->>'_id'", type: text}
+          - {name: customer_id, expr: "doc->>'customer_id'", type: text}
+          - {name: total, expr: "doc->>'total'", type: real}
+      - id: customer
+        where: doc->>'type' = 'customer'
+        fields:
+          - {name: id, expr: "doc->>'_id'", type: text}
+          - {name: name, expr: "doc->>'name'", type: text}
+          - {name: city, expr: "doc->>'city'", type: text}
+
+views:
+  # Each order with its customer. `left` keeps orders whose customer is unknown.
+  - name: order_customer
+    from: order
+    join: {source: customer, kind: left, on: {customer_id: id}}
+    fields: [id, total, customer__name, customer__city]
+    key: [id]
+
+  # Revenue per city, over the join.
+  - name: revenue_by_city
+    from: order
+    join: {source: customer, on: {customer_id: id}}
+    group_by:
+      - {name: city, expr: customer__city}
+    aggregates:
+      - {name: orders, count: id}
+      - {name: revenue, sum: total}

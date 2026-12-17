@@ -1,0 +1,31 @@
+# Two CouchDB databases with the same kinds of documents, in the same tables.
+# Ids can repeat between databases, so rows get a `feed` column and views
+# that copy rows have it in their key.
+# Run: CONN_A=<url of a> CONN_B=<url of b> c2s two-databases.yml
+state: c2s-state.sqlite
+
+sinks:
+  - {id: local, type: sqlite, path: out.sqlite}
+
+feeds:
+  - id: north
+    url_env: CONN_A
+    selector: '{ "selector": { "_id": { "$gt": null } } }'
+    sources:
+      - id: item
+        where: doc->>'type' = 'item'
+        fields:
+          - {name: id, expr: "doc->>'_id'", type: text}
+          - {name: label, expr: "doc->>'label'", type: text}
+  - id: south
+    url_env: CONN_B
+    like: north # same selector and sources, its own address and position
+
+views:
+  - {name: item, from: item, key: [feed, id]}
+  - name: items_by_label
+    from: item
+    group_by:
+      - {name: label, expr: label}
+    aggregates:
+      - {name: items, count: id}
