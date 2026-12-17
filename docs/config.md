@@ -160,16 +160,27 @@ The state file is built from the config, and most changes can be made later:
 | A new view | It is filled from the rows already stored, and its sinks start from a snapshot. |
 | A view's `sinks` | Applied. |
 | A copy view gets more columns, by a new field in its source or a longer `fields` list | The columns are added at the end of the view's table and of the sinks' tables, and filled. |
-| A new source in a feed that was already read | Its table is created and the feed is read again from the start to fill it. |
+| A new source in a feed that was already read | Its table is created and the feed is read again, as described below, to fill it. |
 | A new field in a source, or a changed `expr` or `where` | The feeds of the source are read again. Rows that changed are corrected, and the views and sinks receive only the difference. |
+| A field taken out of a source | Its column is dropped, and nothing is read again. A view that still uses it is refused at startup. |
+| A field renamed | A field taken out and another put in, so the feed is read again to fill the new one. A copy view that listed the old name has to change too, which is refused: add a view with the new name. |
 | A second feed (`like`) for a source | Its table gets the `feed` column. The rows stored so far belong to the feed that was read, and the new feed is read from the start. |
 
-Reading a feed again starts from its first change at the next start, and the log says so. Documents that did not change cost no work, so the views are not rebuilt and nothing is sent to the sinks for them. It still reads the whole database. `--reprocess <feed>` does the same without any change to the config, for instance to pick up documents lost to an outage.
+**Reading a feed again** is a job of its own, next to the reader that follows the feed:
+
+- The reader that follows the feed carries on from where it was, with the new config from its first batch, so changes made after the restart are up to date at once.
+- The job reads the feed from its first change up to where it ends, and ends. Its position is stored, so it carries on after a restart. The log says when it starts and when it is done.
+- A document the following reader applied while the job runs is not overwritten by the job's older copy of it. The following reader notes what it applied, and the notes are dropped when the job ends.
+- Documents that did not change cost no work, so the views are not rebuilt and nothing is sent to the sinks for them. It still reads the whole database from CouchDB.
+- Until the job is done, rows that were not read yet still have what they had before: a new field is empty in them.
+
+`--reprocess <feed>` starts the same job without any change to the config, for instance to pick up documents lost to an outage. Giving it for a feed that was never read does nothing, since that feed reads from the start anyway.
 
 These are refused at startup, with a message saying why:
 
 - Any other change to a view's own definition (a column taken out of `fields`, or a change to `key`, `group_by`, `aggregates` or `join`). Add a new view under another name instead.
-- A new type for a field, since the rows stored for it cannot follow.
+- A view that cannot run: an expression that uses a field the source does not have, or has a mistake. The views are run once on no rows at startup to find this. Views that join are not.
+- A new type for a field in one step, since the rows stored for it cannot follow. Take the field out and, in a later start, put it in with the new type.
 - Taking a feed out of a source, or going back from several feeds to one.
 
 To start over, delete the state file and the sinks' tables. A document that was purged from CouchDB, not deleted, is only dropped that way: no change tells c2s it is gone.

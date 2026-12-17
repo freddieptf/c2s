@@ -1,15 +1,19 @@
 use std::{env, fs, process::ExitCode, sync::Arc};
 
 use c2s_core::Sink;
-use c2s_engine::config::{Config, SinkKind};
+use c2s_engine::config::{Config, Feed, SinkKind};
 use c2s_engine::Engine;
 #[cfg(feature = "duckdb")]
 use c2s_sink_duckdb::DuckDbSink;
 use c2s_sink_postgres::PostgresSink;
 use c2s_sink_sqlite::SqliteSink;
 use c2s_source::CouchSource;
+use cli::Command;
 use env_logger::Env;
 use log::{error, info};
+use tokio::task::JoinSet;
+
+mod cli;
 
 async fn open_sink(kind: &SinkKind) -> Result<Arc<dyn Sink>, String> {
     match kind {
@@ -33,19 +37,17 @@ async fn open_sink(kind: &SinkKind) -> Result<Arc<dyn Sink>, String> {
 }
 
 async fn run() -> Result<(), String> {
-    // `c2s [config] [--reprocess <feed>]...`
-    let mut args = env::args().skip(1);
-    let mut path = None;
-    let mut reprocess = vec![];
-    while let Some(arg) = args.next() {
-        match arg.as_str() {
-            "--reprocess" => {
-                reprocess.push(args.next().ok_or("--reprocess needs a feed id")?);
-            }
-            _ => path = Some(arg),
+    let (path, reprocess) = match cli::parse(env::args().skip(1))? {
+        Command::Help => {
+            println!("{}", cli::USAGE);
+            return Ok(());
         }
-    }
-    let path = path.unwrap_or_else(|| "stream.yml".into());
+        Command::Version => {
+            println!("c2s {}", env!("CARGO_PKG_VERSION"));
+            return Ok(());
+        }
+        Command::Run { config, reprocess } => (config, reprocess),
+    };
     let text = fs::read_to_string(&path).map_err(|e| format!("cannot read {path}: {e}"))?;
     let config = Config::parse(&text).map_err(|e| format!("{path}: {e}"))?;
 
@@ -56,8 +58,10 @@ async fn run() -> Result<(), String> {
     );
 
     for feed in &reprocess {
-        engine.reprocess(feed).await.map_err(|e| e.to_string())?;
-        info!("feed {feed} will be read again from the start");
+        match engine.reprocess(feed).await.map_err(|e| e.to_string())? {
+            true => info!("feed {feed} will be read again from the start, in the background"),
+            false => info!("feed {feed} has not been read yet, so there is nothing to read again"),
+        }
     }
 
     for sink in &config.sinks {
@@ -67,40 +71,71 @@ async fn run() -> Result<(), String> {
         engine.spawn_delivery(sink.id.clone(), opened);
     }
 
-    let mut feeds = Vec::new();
+    let mut tasks = JoinSet::new();
     for feed in &config.feeds {
-        let since = engine
-            .seq(&feed.id)
-            .await
-            .map_err(|e| e.to_string())?
-            .unwrap_or_else(|| "0".into());
-        // The address and password are read from the environment or from files.
-        let source = CouchSource::connect(&feed.connection, &feed.selector)
-            .map_err(|e| format!("feed {}: {e}", feed.id))?
-            .limit(feed.batch_size);
-        let (mut batches, _task) = source.spawn(since.clone(), 2);
-        info!("feed {} starts at {since}", feed.id);
-        let engine = engine.clone();
-        let id = feed.id.clone();
-        feeds.push(tokio::spawn(async move {
-            while let Some(batch) = batches.recv().await {
-                let count = batch.changes.len();
-                // A batch that cannot be applied is not skipped: stopping is
-                // safer than losing changes.
-                let number = engine
-                    .apply_batch(&id, &batch)
-                    .await
-                    .map_err(|e| format!("feed {id}: {e}"))?;
-                info!("feed {id}: applied {count} changes as batch {number}");
-            }
-            Err(format!("feed {id}: the source stopped"))
-        }));
+        tasks.spawn(follow(engine.clone(), feed.clone()));
+        if let Some(since) = engine.backfill(&feed.id).await.map_err(|e| e.to_string())? {
+            tasks.spawn(read_again(engine.clone(), feed.clone(), since));
+        }
     }
-
-    for feed in feeds {
-        feed.await.map_err(|e| e.to_string())??;
+    // The tasks that follow a feed do not end. One that fails stops everything.
+    while let Some(done) = tasks.join_next().await {
+        done.map_err(|e| e.to_string())??;
     }
     Ok::<(), String>(())
+}
+
+/// Opens a reader on a feed. The address and password are read from the
+/// environment or from files.
+fn reader(feed: &Feed) -> Result<CouchSource, String> {
+    CouchSource::connect(&feed.connection, &feed.selector)
+        .map(|source| source.limit(feed.batch_size))
+        .map_err(|e| format!("feed {}: {e}", feed.id))
+}
+
+/// Applies the changes of a feed as they come.
+async fn follow(engine: Arc<Engine>, feed: Feed) -> Result<(), String> {
+    let id = feed.id.clone();
+    let since = engine
+        .seq(&id)
+        .await
+        .map_err(|e| e.to_string())?
+        .unwrap_or_else(|| "0".into());
+    let (mut batches, _task) = reader(&feed)?.spawn(since.clone(), 2);
+    info!("feed {id} starts at {since}");
+    while let Some(batch) = batches.recv().await {
+        let count = batch.changes.len();
+        // A batch that cannot be applied is not skipped: stopping is
+        // safer than losing changes.
+        let number = engine
+            .apply_batch(&id, &batch)
+            .await
+            .map_err(|e| format!("feed {id}: {e}"))?;
+        info!("feed {id}: applied {count} changes as batch {number}");
+    }
+    Err(format!("feed {id}: the source stopped"))
+}
+
+/// Reads a feed again from where the job left off to where the feed ends,
+/// next to the reader that follows it.
+async fn read_again(engine: Arc<Engine>, feed: Feed, since: String) -> Result<(), String> {
+    let id = feed.id.clone();
+    let (mut batches, _task) = reader(&feed)?.spawn_to_end(since.clone(), 2);
+    info!("feed {id}: reading it again from {since}, next to the reader that follows it");
+    while let Some(batch) = batches.recv().await {
+        let count = batch.changes.len();
+        engine
+            .apply_backfill(&id, &batch)
+            .await
+            .map_err(|e| format!("feed {id}: {e}"))?;
+        info!("feed {id}: read {count} documents again");
+    }
+    engine
+        .finish_backfill(&id)
+        .await
+        .map_err(|e| format!("feed {id}: {e}"))?;
+    info!("feed {id}: finished reading it again");
+    Ok(())
 }
 
 #[tokio::main]

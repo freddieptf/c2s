@@ -20,8 +20,14 @@ Each view becomes a table with the view's name. A sink keeps its own position, s
 ## Run
 
 ```
-CONN_STR=https://user:pass@couch.example/db PG_URL=postgres://... c2s [stream.yml] [--reprocess <feed>]...
+CONN_STR=https://user:pass@couch.example/db PG_URL=postgres://... c2s [OPTIONS] [stream.yml]
 ```
+
+| Option | Meaning |
+|---|---|
+| `--reprocess <feed>` | Read the feed again from its first change, as a background job while the feed is followed as before, with no change to the config. Can be given more than once. See [Changing the config](docs/config.md#changing-the-config). |
+| `-h`, `--help` | Print the usage. |
+| `-V`, `--version` | Print the version. |
 
 Credentials are sent as basic auth and never logged. Passwords are not written in `stream.yml`. It names the environment variable or the file that holds each address and password, and a file is read again after a failure, so a rotated password is picked up. See [Connections](#connections).
 

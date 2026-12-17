@@ -614,3 +614,66 @@ async fn a_password_is_not_shown_by_any_failure() {
     let error = CouchSource::connect(&connection(&url, None, Some(&password)), "{}");
     assert!(!error.unwrap_err().to_string().contains(CANARY));
 }
+
+// ---- reading to the end of the feed ----
+
+#[tokio::test]
+async fn reading_to_the_end_stops_there_without_waiting() {
+    let couch = FakeCouch::start().await;
+    couch.reply(
+        200,
+        json!({"last_seq": "2-a", "results": [row("a", "1-a"), row("b", "1-b")]}),
+    );
+    couch.reply(
+        200,
+        json!({"last_seq": "3-a", "results": [row("c", "1-c")]}),
+    );
+    let source = CouchSource::new(&couch.url(""), SELECTOR).unwrap().limit(2);
+    let (mut batches, _task) = source.spawn_to_end("0".into(), 2);
+
+    let first = batches.recv().await.unwrap();
+    assert_eq!(first.changes.len(), 2);
+    let second = batches.recv().await.unwrap();
+    assert_eq!(second.seq, "3-a");
+    // The next answer is empty, which is the end.
+    let end = tokio::time::timeout(Duration::from_secs(5), batches.recv()).await;
+    assert!(end.unwrap().is_none());
+
+    let requests = couch.requests();
+    assert_eq!(requests.len(), 3);
+    assert_eq!(requests[0].query["since"], "0");
+    assert_eq!(requests[1].query["since"], "2-a");
+    assert_eq!(requests[2].query["since"], "3-a");
+    // It asks for what is there, and does not wait for more.
+    assert!(requests.iter().all(|r| r.query["feed"] == "normal"));
+    assert!(requests.iter().all(|r| !r.query.contains_key("timeout")));
+}
+
+#[tokio::test]
+async fn reading_to_the_end_retries_failures() {
+    let couch = FakeCouch::start().await;
+    couch.reply(503, json!({"error": "unavailable"}));
+    couch.reply(
+        200,
+        json!({"last_seq": "1-a", "results": [row("a", "1-a")]}),
+    );
+    let source = CouchSource::new(&couch.url(""), SELECTOR)
+        .unwrap()
+        .timing(fast());
+    let (mut batches, _task) = source.spawn_to_end("0".into(), 1);
+    assert_eq!(batches.recv().await.unwrap().changes.len(), 1);
+    assert!(batches.recv().await.is_none());
+    // The failed request asked for the same position as the one that worked.
+    let requests = couch.requests();
+    assert_eq!(requests[0].query["since"], requests[1].query["since"]);
+}
+
+#[tokio::test]
+async fn following_the_feed_still_waits_for_changes() {
+    let couch = FakeCouch::start().await;
+    let source = CouchSource::new(&couch.url(""), SELECTOR).unwrap();
+    source.changes("0").await.unwrap();
+    let request = &couch.requests()[0];
+    assert_eq!(request.query["feed"], "longpoll");
+    assert!(request.query.contains_key("timeout"));
+}

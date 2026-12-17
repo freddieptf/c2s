@@ -20,6 +20,8 @@ pub struct Plan {
     /// The source was filled by one feed and now is by several, which needs
     /// a `feed` column in its table.
     pub share: bool,
+    /// Fields the table has that the source no longer does.
+    pub gone: Vec<String>,
     /// The fields the stored table has.
     pub stored: Vec<String>,
 }
@@ -63,11 +65,14 @@ pub fn plan(stored: &str, source: &Source) -> Result<Plan, String> {
             }
         }
     }
-    // A field that went away stays in the table, unused.
+    // A field that went away is dropped from the table. The rows keep all
+    // their other values, so nothing has to be read again for it.
     let kept = |name: &str| source.fields.iter().any(|f| f.name == name);
-    plan.reprocess |= old_fields
+    plan.gone = old_fields
         .iter()
-        .any(|(name, ..)| counted(name) && !kept(name));
+        .map(|(name, ..)| name.to_string())
+        .filter(|name| counted(name) && !kept(name))
+        .collect();
     plan.reprocess |= old["where"].as_str() != source.filter.as_deref();
 
     match (old_feeds, source.shared()) {
@@ -149,6 +154,25 @@ mod tests {
         changed.filter = Some("doc->>'type' = 'x'".into());
         let p = plan(&base().definition(), &changed).unwrap();
         assert!(p.reprocess && p.add.is_empty());
+    }
+
+    #[test]
+    fn a_removed_field_is_dropped_without_reading_again() {
+        let mut changed = base();
+        changed.fields.pop();
+        let plan = plan(&base().definition(), &changed).unwrap();
+        assert_eq!(plan.gone, ["n"]);
+        assert!(!plan.reprocess && plan.add.is_empty());
+    }
+
+    #[test]
+    fn a_renamed_field_is_one_dropped_and_one_added() {
+        let mut changed = base();
+        changed.fields[1].name = "count".into();
+        let plan = plan(&base().definition(), &changed).unwrap();
+        assert_eq!(plan.gone, ["n"]);
+        assert_eq!(plan.add.len(), 1);
+        assert!(plan.reprocess);
     }
 
     #[test]

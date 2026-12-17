@@ -130,7 +130,10 @@ impl Engine {
              CREATE TABLE IF NOT EXISTS acks (
                  sink TEXT NOT NULL, view TEXT NOT NULL, batch INTEGER NOT NULL,
                  PRIMARY KEY (sink, view));
-             CREATE TABLE IF NOT EXISTS pruned (view TEXT PRIMARY KEY, upto INTEGER NOT NULL);",
+             CREATE TABLE IF NOT EXISTS pruned (view TEXT PRIMARY KEY, upto INTEGER NOT NULL);
+             CREATE TABLE IF NOT EXISTS live (
+                 feed TEXT NOT NULL, id TEXT NOT NULL, gen INTEGER NOT NULL,
+                 PRIMARY KEY (feed, id)) WITHOUT ROWID;",
         )
         .await?;
         let mut engine = Engine {
@@ -275,7 +278,31 @@ impl Engine {
                 }
             }
         }
+        self.check_views().await?;
         self.ensure_indexes().await
+    }
+
+    /// Runs what each view does with changes once, on none, and undoes it. A
+    /// field a view still uses that the source no longer has, or a mistake
+    /// in an expression, is found now and not when the first change arrives.
+    /// Views that join are not run: their statements need both sides.
+    async fn check_views(&self) -> Result<(), EngineError> {
+        for view in self.config.views.iter().filter(|v| v.join.is_none()) {
+            let fields: Vec<&str> = view.input.fields.iter().map(|f| f.name.as_str()).collect();
+            // Dropping the transaction undoes the tables made on the way.
+            let tx = self.conn.transaction().await?;
+            tx.execute(
+                &format!(
+                    "CREATE TEMP TABLE _changes AS SELECT 1 AS _weight, _id, {} FROM {} WHERE false",
+                    names(&fields),
+                    feed_table(&view.input.id)
+                ),
+                (),
+            )
+            .await?;
+            apply_view(&tx, view, &view.input, None).await?;
+        }
+        Ok(())
     }
 
     /// Adds columns to a copy view and fills them from the stored rows. The
@@ -362,15 +389,15 @@ impl Engine {
     }
 
     /// Creates the table of a source that has none. If its feeds were read
-    /// before, they are read again from the start, since the documents were
-    /// not kept for this source.
+    /// before, they are read again from the start in the background, since
+    /// the documents were not kept for this source.
     async fn create_source(&self, source: &Source) -> Result<(), EngineError> {
         let read = self.feeds_read(source).await?;
         let tx = self.conn.transaction().await?;
         tx.execute(&create_table(source, &feed_table(&source.id)), ())
             .await?;
         for feed in &read {
-            put_meta(&tx, &format!("seq:{feed}"), "0").await?;
+            start_backfill(&tx, feed).await?;
         }
         put_meta(
             &tx,
@@ -381,7 +408,7 @@ impl Engine {
         tx.commit().await?;
         if !read.is_empty() {
             info!(
-                "source {} is new: reading {} again",
+                "source {} is new: reading {} again in the background",
                 source.id,
                 read.join(", ")
             );
@@ -430,7 +457,15 @@ impl Engine {
                 tx.execute(&statement, ()).await?;
             }
         }
+        // Columns the source no longer has are taken out, so that nothing of
+        // them lingers and the name can be used again.
+        let raw = format!("feed_{}", source.id);
+        for name in plan.gone.iter().filter(|_| !plan.share) {
+            drop_column(&tx, &raw, name).await?;
+        }
         for field in plan.add.iter().filter(|_| !plan.share) {
+            // Tables from before columns were dropped may still have it.
+            drop_column(&tx, &raw, &field.name).await?;
             tx.execute(
                 &format!(
                     "ALTER TABLE {table} ADD COLUMN {} {}",
@@ -443,7 +478,7 @@ impl Engine {
         }
         let again: &[String] = if plan.reprocess { &read } else { &[] };
         for feed in again {
-            put_meta(&tx, &format!("seq:{feed}"), "0").await?;
+            start_backfill(&tx, feed).await?;
         }
         put_meta(
             &tx,
@@ -454,7 +489,7 @@ impl Engine {
         tx.commit().await?;
         if !again.is_empty() {
             info!(
-                "source {} changed: reading {} again",
+                "source {} changed: reading {} again in the background",
                 source.id,
                 again.join(", ")
             );
@@ -473,16 +508,46 @@ impl Engine {
         Ok(read)
     }
 
-    /// Makes a feed start again from the first change. Rows that did not
-    /// change cost nothing, so this is how to pick up documents after a
-    /// mistake or an outage that lost some, or to refill what a changed
-    /// source needs.
-    pub async fn reprocess(&self, feed: &str) -> Result<(), EngineError> {
-        if self.config.feed(feed).is_none() {
-            return Err(EngineError::Data(format!("unknown feed {feed}")));
-        }
+    /// Has a feed read again from its first change, as a job of its own next
+    /// to the one that follows the feed, which carries on from where it is.
+    /// Rows that did not change cost nothing, so this is how to pick up
+    /// documents after a mistake or an outage that lost some, or to refill
+    /// what a changed source needs. Returns whether there was anything to
+    /// read: a feed that was never read has nothing to catch up on.
+    pub async fn reprocess(&self, feed: &str) -> Result<bool, EngineError> {
+        let source = self
+            .config
+            .feed(feed)
+            .ok_or_else(|| EngineError::Data(format!("unknown feed {feed}")))?;
         let _guard = self.lock.lock().await;
-        self.set_meta(&format!("seq:{feed}"), "0").await
+        if self.meta(&format!("seq:{feed}")).await?.is_none() {
+            return Ok(false);
+        }
+        let tx = self.conn.transaction().await?;
+        start_backfill(&tx, &source.id).await?;
+        tx.commit().await?;
+        Ok(true)
+    }
+
+    /// Where the job that reads a feed again is, or `None` when there is none.
+    pub async fn backfill(&self, feed: &str) -> Result<Option<String>, EngineError> {
+        let _guard = self.lock.lock().await;
+        self.meta(&format!("backfill:{feed}")).await
+    }
+
+    /// Ends the job that reads a feed again.
+    pub async fn finish_backfill(&self, feed: &str) -> Result<(), EngineError> {
+        let _guard = self.lock.lock().await;
+        let tx = self.conn.transaction().await?;
+        tx.execute(
+            "DELETE FROM meta WHERE key = ?1",
+            params![format!("backfill:{feed}")],
+        )
+        .await?;
+        tx.execute("DELETE FROM live WHERE feed = ?1", params![feed])
+            .await?;
+        tx.commit().await?;
+        Ok(())
     }
 
     /// The two sources of a join view.
@@ -523,6 +588,18 @@ impl Engine {
     /// Applies one batch of changes from a feed to the stored rows and every
     /// view, in a single transaction. Returns the number of the batch.
     pub async fn apply_batch(&self, feed_id: &str, batch: &Batch) -> Result<u64, EngineError> {
+        self.apply(feed_id, batch, Pass::Follow).await
+    }
+
+    /// Applies a batch read by the job that reads a feed again. It is applied
+    /// like any other, except that documents the feed's own reader has
+    /// applied since the job began are left alone: the batch may hold an
+    /// older revision of them.
+    pub async fn apply_backfill(&self, feed_id: &str, batch: &Batch) -> Result<u64, EngineError> {
+        self.apply(feed_id, batch, Pass::Backfill).await
+    }
+
+    async fn apply(&self, feed_id: &str, batch: &Batch, pass: Pass) -> Result<u64, EngineError> {
         if self.config.feed(feed_id).is_none() {
             return Err(EngineError::Data(format!("unknown feed {feed_id}")));
         }
@@ -531,8 +608,17 @@ impl Engine {
             .meta("batch")
             .await?
             .map_or(0, |b| b.parse().unwrap_or(0));
+        let job = format!("backfill:{feed_id}");
+        let backfilling = self.meta(&job).await?.is_some();
+        if pass == Pass::Backfill && !backfilling {
+            return Err(EngineError::Data(format!("feed {feed_id} has no backfill")));
+        }
+        let position = match pass {
+            Pass::Follow => format!("seq:{feed_id}"),
+            Pass::Backfill => job,
+        };
         if batch.changes.is_empty() {
-            self.set_meta(&format!("seq:{feed_id}"), &batch.seq).await?;
+            self.set_meta(&position, &batch.seq).await?;
             return Ok(current);
         }
         let number = current + 1;
@@ -541,12 +627,14 @@ impl Engine {
         let tx = self.conn.transaction().await?;
 
         tx.execute(
-            "CREATE TEMP TABLE _docs (_id TEXT PRIMARY KEY, _deleted INTEGER NOT NULL, doc TEXT NOT NULL)",
+            "CREATE TEMP TABLE _docs (_id TEXT PRIMARY KEY, _deleted INTEGER NOT NULL, doc TEXT NOT NULL, _gen INTEGER NOT NULL)",
             (),
         )
         .await?;
         let insert = tx
-            .prepare("INSERT OR REPLACE INTO _docs (_id, _deleted, doc) VALUES (?1, ?2, ?3)")
+            .prepare(
+                "INSERT OR REPLACE INTO _docs (_id, _deleted, doc, _gen) VALUES (?1, ?2, ?3, ?4)",
+            )
             .await?;
         // A later change to the same document replaces an earlier one.
         for change in &batch.changes {
@@ -554,10 +642,38 @@ impl Engine {
                 .execute(params![
                     change.id.clone(),
                     change.deleted as i64,
-                    change.doc.to_string()
+                    change.doc.to_string(),
+                    revision_number(&change.rev)
                 ])
                 .await?;
             insert.reset();
+        }
+        match pass {
+            // Newer than what the batch holds, or the same: already applied.
+            Pass::Backfill => {
+                tx.execute(
+                    "DELETE FROM _docs WHERE EXISTS (
+                         SELECT 1 FROM live WHERE feed = ?1 AND id = _docs._id AND gen >= _docs._gen)",
+                    params![feed_id],
+                )
+                .await?;
+                if count(&tx, "SELECT COUNT(*) FROM _docs").await? == 0 {
+                    tx.execute("DROP TABLE _docs", ()).await?;
+                    put_meta(&tx, &position, &batch.seq).await?;
+                    tx.commit().await?;
+                    return Ok(current);
+                }
+            }
+            // While a job reads the feed again, note what was applied.
+            Pass::Follow if backfilling => {
+                tx.execute(
+                    "INSERT INTO live (feed, id, gen) SELECT ?1, _id, _gen FROM _docs WHERE true
+                     ON CONFLICT (feed, id) DO UPDATE SET gen = MAX(gen, EXCLUDED.gen)",
+                    params![feed_id],
+                )
+                .await?;
+            }
+            Pass::Follow => {}
         }
 
         for source in self.config.sources_of(feed_id) {
@@ -651,7 +767,7 @@ impl Engine {
         }
         tx.execute("DROP TABLE _docs", ()).await?;
         for (key, value) in [
-            (format!("seq:{feed_id}"), batch.seq.clone()),
+            (position, batch.seq.clone()),
             ("batch".to_string(), number.to_string()),
         ] {
             tx.execute(
@@ -1016,6 +1132,83 @@ async fn put_meta(conn: &Connection, key: &str, value: &str) -> Result<(), Engin
     )
     .await?;
     Ok(())
+}
+
+/// The number a query that counts rows gives. The query is finished when
+/// this returns, so that the tables it read can be changed.
+async fn count(conn: &Connection, sql: &str) -> Result<i64, EngineError> {
+    let mut rows = conn.query(sql, ()).await?;
+    let found = rows.next().await?;
+    Ok(found.map_or(0, |r| r.get::<i64>(0).unwrap_or(0)))
+}
+
+/// Which reader a batch comes from.
+#[derive(Clone, Copy, PartialEq)]
+enum Pass {
+    /// The one that follows the feed.
+    Follow,
+    /// The job that reads it again from the start.
+    Backfill,
+}
+
+/// The number at the front of a revision, `3` for `3-a1b2`. A later
+/// revision of a document has a bigger one.
+fn revision_number(rev: &str) -> i64 {
+    rev.split('-')
+        .next()
+        .and_then(|n| n.parse().ok())
+        .unwrap_or(0)
+}
+
+/// Takes a column out of a table, with the indexes that include it. Does
+/// nothing if there is no such column.
+async fn drop_column(conn: &Connection, table: &str, column: &str) -> Result<(), EngineError> {
+    let mut rows = conn
+        .query(
+            "SELECT 1 FROM pragma_table_info(?1) WHERE name = ?2",
+            params![table, column],
+        )
+        .await?;
+    if rows.next().await?.is_none() {
+        return Ok(());
+    }
+    drop(rows);
+    let mut rows = conn
+        .query(
+            "SELECT il.name FROM pragma_index_list(?1) il
+             WHERE il.origin = 'c'
+               AND EXISTS (SELECT 1 FROM pragma_index_info(il.name) ii WHERE ii.name = ?2)",
+            params![table, column],
+        )
+        .await?;
+    let mut indexes = vec![];
+    while let Some(row) = rows.next().await? {
+        indexes.push(row.get::<String>(0)?);
+    }
+    drop(rows);
+    for index in indexes {
+        conn.execute(&format!("DROP INDEX {}", quote_ident(&index)), ())
+            .await?;
+    }
+    conn.execute(
+        &format!(
+            "ALTER TABLE {} DROP COLUMN {}",
+            quote_ident(table),
+            quote_ident(column)
+        ),
+        (),
+    )
+    .await?;
+    Ok(())
+}
+
+/// Starts the job that reads a feed again from its first change. What the
+/// feed's own reader noted for an earlier job is dropped: it was applied
+/// under the definitions of the time, and has to be read again under these.
+async fn start_backfill(conn: &Connection, feed: &str) -> Result<(), EngineError> {
+    conn.execute("DELETE FROM live WHERE feed = ?1", params![feed])
+        .await?;
+    put_meta(conn, &format!("backfill:{feed}"), "0").await
 }
 
 /// The statement that creates the table of a source under a name.

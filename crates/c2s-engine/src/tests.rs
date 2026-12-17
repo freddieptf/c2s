@@ -611,10 +611,12 @@ async fn a_failed_batch_changes_nothing() {
     group_by:
       - {name: place, expr: label}
     aggregates:
-      - {name: total, sum: no_such_column}"#;
+      - {name: total, sum: "abs(-9223372036854775807 - 1)"}"#;
+    // Fine on no rows, which is all that is checked at startup, and an
+    // error on the first one.
     let mut h = Harness::new(&[ITEMS, broken]).await;
     let error = h.try_push(&[Put("a", ALPHA, JAN)]).await.unwrap_err();
-    assert!(error.to_string().contains("no_such_column"), "{error}");
+    assert!(error.to_string().contains("overflow"), "{error}");
     assert_eq!(h.engine.batch().await.unwrap(), 0);
     assert_eq!(h.engine.seq("item").await.unwrap(), None);
     assert!(h.engine.view_rows("items").await.unwrap().is_empty());
@@ -1293,6 +1295,15 @@ fn tombstone(id: &str) -> DocChange {
     }
 }
 
+/// A batch read by the job that reads the feed again.
+async fn backfill_batch(h: &Harness, n: u32, changes: Vec<DocChange>) {
+    let batch = Batch {
+        seq: format!("{n}-b"),
+        changes,
+    };
+    h.engine.apply_backfill("all", &batch).await.unwrap();
+}
+
 async fn feed_batch(h: &Harness, n: u32, changes: Vec<DocChange>) {
     let batch = Batch {
         seq: format!("{n}-s"),
@@ -1410,10 +1421,12 @@ async fn a_source_added_to_a_feed_already_read_is_filled_by_reading_it_again() {
     let views = "  - {name: extra_rows, from: extras, key: [id], sinks: [a]}";
     let config = Config::parse(&types_yaml(&state, EXTRAS, views)).unwrap();
     let engine = Engine::open(config).await.unwrap();
-    // The feed starts over, since the documents of the new source were not kept.
-    assert_eq!(engine.seq("all").await.unwrap().as_deref(), Some("0"));
+    // The documents of the new source were not kept, so they are read again
+    // next to the reader that follows the feed, which stays where it was.
+    assert_eq!(engine.backfill("all").await.unwrap().as_deref(), Some("0"));
+    assert_eq!(engine.seq("all").await.unwrap().as_deref(), Some("1-s"));
     let h = Harness::with(engine).await;
-    feed_batch(&h, 2, docs).await;
+    backfill_batch(&h, 2, docs).await;
     h.deliver().await;
 
     assert_eq!(
@@ -1475,9 +1488,9 @@ async fn a_changed_source_is_corrected_by_reading_it_again() {
     let engine = Engine::open(Config::parse(&with_size).unwrap())
         .await
         .unwrap();
-    assert_eq!(engine.seq("all").await.unwrap().as_deref(), Some("0"));
+    assert_eq!(engine.backfill("all").await.unwrap().as_deref(), Some("0"));
     let h = Harness::with(engine).await;
-    feed_batch(&h, 2, docs.clone()).await;
+    backfill_batch(&h, 2, docs.clone()).await;
     h.deliver().await;
     assert_eq!(
         sorted(h.engine.view_rows("sizes").await.unwrap()),
@@ -1496,9 +1509,9 @@ async fn a_changed_source_is_corrected_by_reading_it_again() {
     // The place now comes from another part of the document: rows and totals follow.
     let moved = with_size.replace("doc->'data'->>'place'", "doc->'data'->>'alt'");
     let engine = Engine::open(Config::parse(&moved).unwrap()).await.unwrap();
-    assert_eq!(engine.seq("all").await.unwrap().as_deref(), Some("0"));
+    assert_eq!(engine.backfill("all").await.unwrap().as_deref(), Some("0"));
     let h = Harness::with(engine).await;
-    feed_batch(&h, 3, docs.clone()).await;
+    backfill_batch(&h, 3, docs.clone()).await;
     h.deliver().await;
     assert_eq!(
         h.a.rows("item_rows"),
@@ -1526,7 +1539,7 @@ async fn a_changed_source_is_corrected_by_reading_it_again() {
         .await
         .unwrap();
     let h = Harness::with(engine).await;
-    feed_batch(&h, 4, docs).await;
+    backfill_batch(&h, 4, docs).await;
     h.deliver().await;
     assert_eq!(
         h.a.rows("item_rows"),
@@ -1560,15 +1573,31 @@ async fn views_stored_with_their_source_fields_are_still_accepted() {
 async fn a_feed_can_be_made_to_start_over() {
     let h = Harness::with(Engine::open(types_config(":memory:", "")).await.unwrap()).await;
     feed_batch(&h, 1, vec![typed_doc("d1", "item", "alpha")]).await;
+    assert_eq!(h.engine.backfill("all").await.unwrap(), None);
+    assert!(h.engine.reprocess("all").await.unwrap());
+    // It is read again as a job of its own. The reader that follows the feed
+    // stays where it was.
+    assert_eq!(
+        h.engine.backfill("all").await.unwrap().as_deref(),
+        Some("0")
+    );
     assert_eq!(h.engine.seq("all").await.unwrap().as_deref(), Some("1-s"));
-    h.engine.reprocess("all").await.unwrap();
-    assert_eq!(h.engine.seq("all").await.unwrap().as_deref(), Some("0"));
     assert!(h.engine.reprocess("nope").await.is_err());
     // Reading it again changes nothing.
-    feed_batch(&h, 2, vec![typed_doc("d1", "item", "alpha")]).await;
+    backfill_batch(&h, 2, vec![typed_doc("d1", "item", "alpha")]).await;
+    h.engine.finish_backfill("all").await.unwrap();
+    assert_eq!(h.engine.backfill("all").await.unwrap(), None);
     h.deliver().await;
     assert_eq!(h.a.rows("item_rows"), vec![row(&["d1", "alpha"])]);
     assert_eq!(outbox_after(&h, "item_rows", 1).await, 0);
+}
+
+/// A feed that was never read has nothing to catch up on: it reads from the start anyway.
+#[tokio::test]
+async fn a_feed_never_read_has_nothing_to_read_again() {
+    let h = Harness::with(Engine::open(types_config(":memory:", "")).await.unwrap()).await;
+    assert!(!h.engine.reprocess("all").await.unwrap());
+    assert_eq!(h.engine.backfill("all").await.unwrap(), None);
 }
 
 #[test]
@@ -2246,4 +2275,294 @@ fn a_feed_names_its_connection_the_same_way() {
     assert!(error.contains("not both"), "{error}");
     let error = feeds_with("url_env: A", "url_env: B, client_cert_file: c.pem").unwrap_err();
     assert!(error.contains("go together"), "{error}");
+}
+
+// ---- reading a feed again next to the reader that follows it ----
+
+/// A document with a revision number.
+fn rev_of(id: &str, doc_type: &str, place: &str, rev: u32) -> DocChange {
+    let mut change = typed_doc(id, doc_type, place);
+    change.rev = format!("{rev}-x");
+    change.doc["_rev"] = json!(change.rev);
+    change
+}
+
+fn gone(id: &str, rev: u32) -> DocChange {
+    let mut change = tombstone(id);
+    change.rev = format!("{rev}-x");
+    change.doc["_rev"] = json!(change.rev);
+    change
+}
+
+async fn started_over(state: &str) -> Harness {
+    let h = Harness::with(Engine::open(types_config(state, "")).await.unwrap()).await;
+    feed_batch(
+        &h,
+        1,
+        vec![
+            rev_of("d1", "item", "alpha", 1),
+            rev_of("d2", "item", "beta", 1),
+            rev_of("d3", "item", "gamma", 1),
+            rev_of("d4", "item", "delta", 1),
+        ],
+    )
+    .await;
+    assert!(h.engine.reprocess("all").await.unwrap());
+    h
+}
+
+#[tokio::test]
+async fn the_feed_goes_on_while_a_job_reads_it_again() {
+    let h = started_over(":memory:").await;
+    // A change arrives, and is applied at once, before the job has read anything.
+    feed_batch(&h, 2, vec![rev_of("d1", "item", "alpha again", 2)]).await;
+    h.deliver().await;
+    assert_eq!(h.a.rows("item_rows")[0], row(&["d1", "alpha again"]));
+    assert_eq!(h.engine.seq("all").await.unwrap().as_deref(), Some("2-s"));
+    assert_eq!(
+        h.engine.backfill("all").await.unwrap().as_deref(),
+        Some("0")
+    );
+
+    // The job reads on from where it was, and has its own position.
+    backfill_batch(&h, 1, vec![rev_of("d2", "item", "beta", 1)]).await;
+    assert_eq!(
+        h.engine.backfill("all").await.unwrap().as_deref(),
+        Some("1-b")
+    );
+    assert_eq!(h.engine.seq("all").await.unwrap().as_deref(), Some("2-s"));
+}
+
+#[tokio::test]
+async fn a_job_does_not_undo_what_the_feed_applied() {
+    let h = started_over(":memory:").await;
+    // Changed, deleted and moved to another source, all after the job began.
+    feed_batch(
+        &h,
+        2,
+        vec![
+            rev_of("d1", "item", "alpha again", 2),
+            gone("d2", 2),
+            rev_of("d3", "entry", "gamma", 2),
+        ],
+    )
+    .await;
+    // The job read the older versions before that happened.
+    backfill_batch(
+        &h,
+        1,
+        vec![
+            rev_of("d1", "item", "alpha", 1),
+            rev_of("d2", "item", "beta", 1),
+            rev_of("d3", "item", "gamma", 1),
+            rev_of("d4", "item", "delta", 1),
+        ],
+    )
+    .await;
+    h.deliver().await;
+    assert_eq!(
+        h.a.rows("item_rows"),
+        vec![row(&["d1", "alpha again"]), row(&["d4", "delta"])]
+    );
+    assert_eq!(
+        h.engine.view_rows("entries_by_label").await.unwrap().len(),
+        1
+    );
+}
+
+#[tokio::test]
+async fn a_job_applies_what_is_newer_than_the_feed_has() {
+    let h = started_over(":memory:").await;
+    feed_batch(&h, 2, vec![rev_of("d1", "item", "second", 2)]).await;
+    // The feed has not reached this change yet, but the job has.
+    backfill_batch(&h, 1, vec![rev_of("d1", "item", "third", 3)]).await;
+    h.deliver().await;
+    assert_eq!(h.a.rows("item_rows")[0], row(&["d1", "third"]));
+}
+
+#[tokio::test]
+async fn what_the_feed_applied_is_remembered_across_a_restart() {
+    let state = temp_state("job-restart");
+    let h = started_over(&state).await;
+    feed_batch(&h, 2, vec![rev_of("d1", "item", "alpha again", 2)]).await;
+    backfill_batch(&h, 1, vec![rev_of("d2", "item", "beta", 1)]).await;
+    drop(h);
+
+    let engine = Engine::open(types_config(&state, "")).await.unwrap();
+    assert_eq!(
+        engine.backfill("all").await.unwrap().as_deref(),
+        Some("1-b")
+    );
+    let h = Harness::with(engine).await;
+    backfill_batch(&h, 2, vec![rev_of("d1", "item", "alpha", 1)]).await;
+    assert_eq!(
+        sorted(h.engine.view_rows("item_rows").await.unwrap())[0],
+        row(&["d1", "alpha again"])
+    );
+    clean(&state);
+}
+
+#[tokio::test]
+async fn a_finished_job_leaves_nothing_behind() {
+    let h = started_over(":memory:").await;
+    feed_batch(&h, 2, vec![rev_of("d1", "item", "alpha again", 2)]).await;
+    let remembered = || async {
+        let mut rows = h
+            .engine
+            .conn
+            .query("SELECT COUNT(*) FROM live", ())
+            .await
+            .unwrap();
+        rows.next().await.unwrap().unwrap().get::<i64>(0).unwrap()
+    };
+    assert_eq!(remembered().await, 1);
+    h.engine.finish_backfill("all").await.unwrap();
+    assert_eq!(h.engine.backfill("all").await.unwrap(), None);
+    assert_eq!(remembered().await, 0);
+    // Nothing is noted for changes that come after, and a job cannot be fed.
+    feed_batch(&h, 3, vec![rev_of("d1", "item", "alpha once more", 3)]).await;
+    assert_eq!(remembered().await, 0);
+    let batch = Batch {
+        seq: "9-b".into(),
+        changes: vec![rev_of("d1", "item", "stale", 1)],
+    };
+    assert!(h.engine.apply_backfill("all", &batch).await.is_err());
+}
+
+/// The `size` column of the stored rows of `items`, in the order of their ids.
+async fn sizes(engine: &Engine) -> Vec<libsql::Value> {
+    let query = "SELECT size FROM feed_items ORDER BY _id";
+    let mut rows = engine.conn.query(query, ()).await.unwrap();
+    let mut out = vec![];
+    while let Some(row) = rows.next().await.unwrap() {
+        out.push(row.get_value(0).unwrap());
+    }
+    out
+}
+
+/// A field can be taken out and put back, also with another type. What was
+/// in the column does not come back.
+#[tokio::test]
+async fn a_removed_field_can_be_added_again() {
+    let state = temp_state("field-again");
+    let listed = |yaml: String| {
+        yaml.replace(
+            "{name: item_rows, from: items, key: [id], sinks: [a]}",
+            "{name: item_rows, from: items, key: [id], fields: [id, place], sinks: [a]}",
+        )
+    };
+    let plain = listed(types_yaml(&state, "", ""));
+    let with_size = listed(sized(&types_yaml(&state, "", "")));
+    let open = |yaml: &str| Engine::open(Config::parse(yaml).unwrap());
+    let docs = vec![doc_with("d1", "item", json!({"place": "alpha", "size": 3}))];
+
+    let h = Harness::with(open(&plain).await.unwrap()).await;
+    feed_batch(&h, 1, docs.clone()).await;
+    drop(h);
+
+    // Added, read again.
+    let engine = open(&with_size).await.unwrap();
+    let h = Harness::with(engine).await;
+    backfill_batch(&h, 2, docs.clone()).await;
+    assert_eq!(sizes(&h.engine).await, [libsql::Value::Integer(3)]);
+    drop(h);
+
+    // Removed: the column is gone, and nothing has to be read again for it.
+    let engine = open(&plain).await.unwrap();
+    assert!(engine
+        .conn
+        .query("SELECT size FROM feed_items", ())
+        .await
+        .is_err());
+    drop(engine);
+
+    // Added again: it starts empty, then is read.
+    let engine = open(&with_size).await.unwrap();
+    assert_eq!(sizes(&engine).await, [libsql::Value::Null]);
+    let h = Harness::with(engine).await;
+    backfill_batch(&h, 3, docs.clone()).await;
+    assert_eq!(sizes(&h.engine).await, [libsql::Value::Integer(3)]);
+    drop(h);
+
+    // Removed, and added back as text: the old column does not decide its type.
+    drop(open(&plain).await.unwrap());
+    let as_text = with_size.replace(
+        "{name: size, expr: \"doc->'data'->>'size'\", type: integer}",
+        "{name: size, expr: \"doc->'data'->>'size'\", type: text}",
+    );
+    let h = Harness::with(open(&as_text).await.unwrap()).await;
+    backfill_batch(&h, 4, docs).await;
+    assert_eq!(sizes(&h.engine).await, [libsql::Value::Text("3".into())]);
+    clean(&state);
+}
+
+/// A view that uses a field its source no longer has is found when the
+/// config is read, not when the first change reaches it.
+#[tokio::test]
+async fn a_view_that_uses_a_removed_field_is_refused_at_startup() {
+    let state = temp_state("in-use");
+    let view = "  - name: sizes\n    from: items\n    sinks: [a]\n    group_by:\n      - {name: place, expr: place}\n    aggregates:\n      - {name: total, sum: size}";
+    let listed = |yaml: String| {
+        yaml.replace(
+            "{name: item_rows, from: items, key: [id], sinks: [a]}",
+            "{name: item_rows, from: items, key: [id], fields: [id, place], sinks: [a]}",
+        )
+    };
+    let with = listed(sized(&types_yaml(&state, "", view)));
+    let without = listed(types_yaml(&state, "", view));
+    drop(Engine::open(Config::parse(&with).unwrap()).await.unwrap());
+
+    let error = Engine::open(Config::parse(&without).unwrap()).await;
+    let message = error.err().expect("refused").to_string();
+    assert!(message.contains("view sizes"), "{message}");
+    assert!(message.contains("no such column: size"), "{message}");
+    clean(&state);
+}
+
+#[tokio::test]
+async fn a_mistake_in_an_expression_is_found_at_startup() {
+    let state = temp_state("typo");
+    let view = "  - name: typo\n    from: items\n    sinks: [a]\n    group_by:\n      - {name: place, expr: plcae}\n    aggregates:\n      - {name: total, count: id}";
+    let yaml = types_yaml(&state, "", view);
+    let error = Engine::open(Config::parse(&yaml).unwrap()).await;
+    let message = error.err().expect("refused").to_string();
+    assert!(
+        message.contains("view typo") && message.contains("plcae"),
+        "{message}"
+    );
+    clean(&state);
+}
+
+/// A job that starts while another is running, because the config changed
+/// again, reads everything: what the feed applied under the old definitions
+/// is not noted any more.
+#[tokio::test]
+async fn a_job_started_again_reads_what_the_feed_applied_before() {
+    let h = started_over(":memory:").await;
+    feed_batch(&h, 2, vec![rev_of("d1", "item", "alpha again", 2)]).await;
+    let remembered = || async {
+        let mut rows = h
+            .engine
+            .conn
+            .query("SELECT COUNT(*) FROM live", ())
+            .await
+            .unwrap();
+        rows.next().await.unwrap().unwrap().get::<i64>(0).unwrap()
+    };
+    assert_eq!(remembered().await, 1);
+
+    backfill_batch(&h, 1, vec![rev_of("d2", "item", "beta", 1)]).await;
+    assert!(h.engine.reprocess("all").await.unwrap());
+    assert_eq!(remembered().await, 0);
+    assert_eq!(
+        h.engine.backfill("all").await.unwrap().as_deref(),
+        Some("0")
+    );
+
+    // Read from the start, nothing is held back.
+    h.deliver().await;
+    let (_, before) = h.a.calls("item_rows");
+    backfill_batch(&h, 1, vec![rev_of("d1", "item", "another", 2)]).await;
+    h.deliver().await;
+    assert_eq!(h.a.calls("item_rows").1, before + 2);
 }

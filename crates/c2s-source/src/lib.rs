@@ -207,23 +207,38 @@ impl CouchSource {
     /// Waits for changes after `since`. Returns an empty batch, with the
     /// position to continue from, if none arrive before the timeout.
     pub async fn changes(&self, since: &str) -> Result<Batch, SourceError> {
+        self.fetch(since, self.timing.longpoll).await
+    }
+
+    /// Asks for the changes after `since`, and waits up to `wait` for some
+    /// to come. With no wait it answers at once.
+    async fn fetch(&self, since: &str, wait: Duration) -> Result<Batch, SourceError> {
         let (mut url, credentials) = {
             let target = self.target.lock().unwrap();
             (target.url.clone(), target.credentials.clone())
         };
-        url.query_pairs_mut()
-            .append_pair("filter", "_selector")
-            .append_pair("include_docs", "true")
-            .append_pair("feed", "longpoll")
-            .append_pair("timeout", &self.timing.longpoll.as_millis().to_string())
-            .append_pair("limit", &self.limit.to_string())
-            .append_pair("since", since);
+        {
+            let mut query = url.query_pairs_mut();
+            query
+                .append_pair("filter", "_selector")
+                .append_pair("include_docs", "true");
+            if wait.is_zero() {
+                query.append_pair("feed", "normal");
+            } else {
+                query
+                    .append_pair("feed", "longpoll")
+                    .append_pair("timeout", &wait.as_millis().to_string());
+            }
+            query
+                .append_pair("limit", &self.limit.to_string())
+                .append_pair("since", since);
+        }
 
         let mut request = self
             .http
             .post(url)
             .header(reqwest::header::CONTENT_TYPE, "application/json")
-            .timeout(self.timing.longpoll + Duration::from_secs(30))
+            .timeout(wait + Duration::from_secs(30))
             .body(self.selector.clone());
         if let Some((user, password)) = &credentials {
             request = request.basic_auth(user, Some(password));
@@ -245,6 +260,41 @@ impl CouchSource {
             });
         }
         parse(&body)
+    }
+
+    /// Reads the changes after `since` up to where the feed ends now, in the
+    /// background, up to `ahead` batches before the consumer takes them. The
+    /// channel closes at the end, and changes made later are left to
+    /// whoever follows the feed. Failed requests are retried forever.
+    pub fn spawn_to_end(
+        self,
+        since: String,
+        ahead: usize,
+    ) -> (mpsc::Receiver<Batch>, JoinHandle<()>) {
+        let (sender, receiver) = mpsc::channel(ahead.max(1));
+        let task = tokio::spawn(async move {
+            let mut since = since;
+            let mut backoff = self.timing.retry_initial;
+            loop {
+                match self.fetch(&since, Duration::ZERO).await {
+                    Ok(batch) if batch.changes.is_empty() => return,
+                    Ok(batch) => {
+                        backoff = self.timing.retry_initial;
+                        since = batch.seq.clone();
+                        if sender.send(batch).await.is_err() {
+                            return;
+                        }
+                    }
+                    Err(err) => {
+                        warn!("changes request failed, retrying in {backoff:?}: {err}");
+                        tokio::time::sleep(backoff).await;
+                        backoff = (backoff * 2).min(self.timing.retry_max);
+                        self.reload();
+                    }
+                }
+            }
+        });
+        (receiver, task)
     }
 
     /// Reads changes in the background, up to `ahead` batches before the
