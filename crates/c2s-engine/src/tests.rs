@@ -2589,3 +2589,127 @@ async fn a_job_started_again_reads_what_the_feed_applied_before() {
     h.deliver().await;
     assert_eq!(h.a.calls("item_rows").1, before + 2);
 }
+
+/// A field can get another type in one step if no view uses it: its column
+/// is made again, and the feed is read again to fill it.
+#[tokio::test]
+async fn a_field_can_change_type_when_no_view_uses_it() {
+    let state = temp_state("retype");
+    let listed = |yaml: String| {
+        yaml.replace(
+            "{name: item_rows, from: items, key: [id], sinks: [a]}",
+            "{name: item_rows, from: items, key: [id], fields: [id, place], sinks: [a]}",
+        )
+    };
+    let integer = listed(sized(&types_yaml(&state, "", "")));
+    let text_typed = integer.replace(
+        "{name: size, expr: \"doc->'data'->>'size'\", type: integer}",
+        "{name: size, expr: \"doc->'data'->>'size'\", type: text}",
+    );
+    assert_ne!(integer, text_typed);
+    let docs = vec![doc_with("d1", "item", json!({"place": "alpha", "size": 3}))];
+
+    let h = Harness::with(
+        Engine::open(Config::parse(&integer).unwrap())
+            .await
+            .unwrap(),
+    )
+    .await;
+    feed_batch(&h, 1, docs.clone()).await;
+    assert_eq!(sizes(&h.engine).await, [libsql::Value::Integer(3)]);
+    drop(h);
+
+    let engine = Engine::open(Config::parse(&text_typed).unwrap())
+        .await
+        .unwrap();
+    assert_eq!(engine.backfill("all").await.unwrap().as_deref(), Some("0"));
+    assert_eq!(engine.seq("all").await.unwrap().as_deref(), Some("1-s"));
+    assert_eq!(sizes(&engine).await, [libsql::Value::Null]);
+    let h = Harness::with(engine).await;
+    backfill_batch(&h, 2, docs).await;
+    assert_eq!(sizes(&h.engine).await, [libsql::Value::Text("3".into())]);
+    clean(&state);
+}
+
+/// A view built over a field keeps the type the field had, so it is refused.
+#[tokio::test]
+async fn a_field_a_view_uses_cannot_change_type() {
+    let state = temp_state("retype-used");
+    let view = "  - name: sizes\n    from: items\n    sinks: [a]\n    group_by:\n      - {name: place, expr: place}\n    aggregates:\n      - {name: total, sum: size}";
+    let integer = sized(&types_yaml(&state, "", view));
+    let text_typed = integer.replace(
+        "{name: size, expr: \"doc->'data'->>'size'\", type: integer}",
+        "{name: size, expr: \"doc->'data'->>'size'\", type: text}",
+    );
+    assert_ne!(integer, text_typed);
+    drop(
+        Engine::open(Config::parse(&integer).unwrap())
+            .await
+            .unwrap(),
+    );
+
+    let error = Engine::open(Config::parse(&text_typed).unwrap()).await;
+    let message = error.err().expect("refused").to_string();
+    assert!(message.contains("size changed type"), "{message}");
+    assert!(
+        message.contains("view sizes") || message.contains("view item_rows"),
+        "{message}"
+    );
+    clean(&state);
+}
+
+/// A document that was purged leaves no change to read, so a row is gone
+/// when a whole read of the feed does not meet it.
+#[tokio::test]
+async fn rows_of_purged_documents_go_when_the_job_ends() {
+    let h = started_over(":memory:").await;
+    // d3 is not read, being purged. d4 is not read either, but the feed's
+    // own reader changed it meanwhile, so it is there.
+    feed_batch(&h, 2, vec![rev_of("d4", "item", "delta again", 2)]).await;
+    backfill_batch(
+        &h,
+        1,
+        vec![
+            rev_of("d1", "item", "alpha", 1),
+            rev_of("d2", "item", "beta", 1),
+        ],
+    )
+    .await;
+    h.deliver().await;
+    assert_eq!(h.a.rows("item_rows").len(), 4);
+
+    assert_eq!(h.engine.finish_backfill("all").await.unwrap(), 1);
+    h.deliver().await;
+    assert_eq!(
+        h.a.rows("item_rows"),
+        vec![
+            row(&["d1", "alpha"]),
+            row(&["d2", "beta"]),
+            row(&["d4", "delta again"])
+        ]
+    );
+    assert_eq!(h.engine.backfill("all").await.unwrap(), None);
+    // Nothing is left to find the next time.
+    h.engine.reprocess("all").await.unwrap();
+    assert_eq!(h.engine.finish_backfill("all").await.unwrap(), 3);
+}
+
+/// What a job reads is not removed, also when the feed's reader has newer
+/// copies of all of it.
+#[tokio::test]
+async fn a_job_that_reads_everything_removes_nothing() {
+    let h = started_over(":memory:").await;
+    backfill_batch(
+        &h,
+        1,
+        vec![
+            rev_of("d1", "item", "alpha", 1),
+            rev_of("d2", "item", "beta", 1),
+            rev_of("d3", "item", "gamma", 1),
+            rev_of("d4", "item", "delta", 1),
+        ],
+    )
+    .await;
+    assert_eq!(h.engine.finish_backfill("all").await.unwrap(), 0);
+    assert_eq!(h.engine.view_rows("item_rows").await.unwrap().len(), 4);
+}

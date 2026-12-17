@@ -715,3 +715,41 @@ fn shared_sources_are_joined_with_their_feed() {
     );
     assert!(Config::parse(&mixed).is_err());
 }
+
+/// A mistake in a view over a join is found at startup, from either side.
+#[tokio::test]
+async fn a_join_view_that_cannot_run_is_refused_at_startup() {
+    let broken = |view: &str| {
+        let views = format!("\nviews:\n{view}");
+        yaml(":memory:", false, &views)
+    };
+    let copy = r#"  - name: typo
+    from: item
+    join: {source: owner, on: {owner_id: id}}
+    fields: [id, owner__name]
+    key: [id]
+    sinks: [a]"#;
+    assert!(Engine::open(Config::parse(&broken(copy)).unwrap())
+        .await
+        .is_ok());
+
+    let aggregate = r#"  - name: typo
+    from: item
+    join: {source: owner, on: {owner_id: id}}
+    sinks: [a]
+    group_by:
+      - {name: region, expr: owner__regoin}
+    aggregates:
+      - {name: items, count: id}"#;
+    let error = Engine::open(Config::parse(&broken(aggregate)).unwrap()).await;
+    let message = error.err().expect("refused").to_string();
+    assert!(
+        message.contains("view typo") && message.contains("regoin"),
+        "{message}"
+    );
+
+    let left = aggregate.replace("{source: owner,", "{source: owner, kind: left,");
+    assert!(Engine::open(Config::parse(&broken(&left)).unwrap())
+        .await
+        .is_err());
+}

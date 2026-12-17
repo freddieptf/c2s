@@ -130,10 +130,13 @@ async fn read_again(engine: Arc<Engine>, feed: Feed, since: String) -> Result<()
             .map_err(|e| format!("feed {id}: {e}"))?;
         info!("feed {id}: read {count} documents again");
     }
-    engine
+    let purged = engine
         .finish_backfill(&id)
         .await
         .map_err(|e| format!("feed {id}: {e}"))?;
+    if purged > 0 {
+        info!("feed {id}: removed {purged} documents that are no longer in the database");
+    }
     info!("feed {id}: finished reading it again");
     Ok(())
 }

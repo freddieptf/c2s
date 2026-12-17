@@ -22,6 +22,9 @@ pub struct Plan {
     pub share: bool,
     /// Fields the table has that the source no longer does.
     pub gone: Vec<String>,
+    /// Fields that have another type now. They are among `add`: the column
+    /// is made again with the new type and filled by reading the feeds again.
+    pub retyped: Vec<String>,
     /// The fields the stored table has.
     pub stored: Vec<String>,
 }
@@ -53,10 +56,9 @@ pub fn plan(stored: &str, source: &Source) -> Result<Plan, String> {
     for field in source.fields.iter().filter(|f| counted(&f.name)) {
         match old_fields.iter().find(|(name, ..)| *name == field.name) {
             Some((_, _, ty)) if *ty != format!("{:?}", field.ty) => {
-                return Err(format!(
-                    "field {} changed type, which stored rows cannot follow",
-                    field.name
-                ))
+                plan.retyped.push(field.name.clone());
+                plan.add.push(field.clone());
+                plan.reprocess = true;
             }
             Some((_, expr, _)) => plan.reprocess |= *expr != field.expr,
             None => {
@@ -176,10 +178,13 @@ mod tests {
     }
 
     #[test]
-    fn a_new_type_is_refused() {
+    fn a_new_type_makes_the_column_again_and_reads_the_feed_again() {
         let mut changed = base();
         changed.fields[1].ty = ColumnType::Text;
-        assert!(plan(&base().definition(), &changed).is_err());
+        let plan = plan(&base().definition(), &changed).unwrap();
+        assert_eq!(plan.retyped, ["n"]);
+        assert_eq!(plan.add.len(), 1);
+        assert!(plan.reprocess && plan.gone.is_empty());
     }
 
     #[test]

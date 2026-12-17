@@ -17,7 +17,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use c2s_core::{
-    quote_ident, Batch, Change, Column, ColumnType, Sink, SinkError, Value, ViewSchema,
+    quote_ident, Batch, Change, Column, ColumnType, DocChange, Sink, SinkError, Value, ViewSchema,
 };
 use config::{Config, Source, View, ViewKind};
 use libsql::{params, Builder, Connection};
@@ -285,22 +285,37 @@ impl Engine {
     /// Runs what each view does with changes once, on none, and undoes it. A
     /// field a view still uses that the source no longer has, or a mistake
     /// in an expression, is found now and not when the first change arrives.
-    /// Views that join are not run: their statements need both sides.
+    /// A view that joins is run for the changes of each side.
     async fn check_views(&self) -> Result<(), EngineError> {
-        for view in self.config.views.iter().filter(|v| v.join.is_none()) {
-            let fields: Vec<&str> = view.input.fields.iter().map(|f| f.name.as_str()).collect();
-            // Dropping the transaction undoes the tables made on the way.
-            let tx = self.conn.transaction().await?;
-            tx.execute(
-                &format!(
-                    "CREATE TEMP TABLE _changes AS SELECT 1 AS _weight, _id, {} FROM {} WHERE false",
-                    names(&fields),
-                    feed_table(&view.input.id)
-                ),
-                (),
-            )
-            .await?;
-            apply_view(&tx, view, &view.input, None).await?;
+        for view in &self.config.views {
+            let changed: Vec<&Source> = match &view.join {
+                None => vec![&view.input],
+                Some(join) => {
+                    let (left, right) = self.sides(view, join);
+                    vec![left, right]
+                }
+            };
+            for source in changed {
+                let fields: Vec<&str> = source.fields.iter().map(|f| f.name.as_str()).collect();
+                // Dropping the transaction undoes the tables made on the way.
+                let tx = self.conn.transaction().await?;
+                tx.execute(
+                    &format!(
+                        "CREATE TEMP TABLE _changes AS SELECT 1 AS _weight, _id, {} FROM {} WHERE false",
+                        names(&fields),
+                        feed_table(&source.id)
+                    ),
+                    (),
+                )
+                .await?;
+                match &view.join {
+                    None => apply_view(&tx, view, source, None).await?,
+                    Some(join) => {
+                        let (left, right) = self.sides(view, join);
+                        apply_joined(&tx, view, (left, right, join), &source.id, 0).await?;
+                    }
+                }
+            }
         }
         Ok(())
     }
@@ -427,6 +442,22 @@ impl Engine {
             ))
         };
         let plan = migrate::plan(stored, source).map_err(refuse)?;
+        // A column of a view has the type its field had when the view was
+        // built, and views are not rebuilt, so a field they read keeps its type.
+        for name in &plan.retyped {
+            let view = self
+                .config
+                .views
+                .iter()
+                .find(|v| reads(v, &source.id) && mentions(v, &source.id, name));
+            if let Some(view) = view {
+                return Err(refuse(format!(
+                    "field {name} changed type, and view {} uses it. Add a view under \
+                     another name that reads it, and take this one out",
+                    view.name
+                )));
+            }
+        }
         let read = self.feeds_read(source).await?;
         let table = feed_table(&source.id);
 
@@ -535,8 +566,36 @@ impl Engine {
         self.meta(&format!("backfill:{feed}")).await
     }
 
-    /// Ends the job that reads a feed again.
-    pub async fn finish_backfill(&self, feed: &str) -> Result<(), EngineError> {
+    /// Ends the job that reads a feed again, after it has read to the end.
+    /// A stored row of a document the job did not see, and the feed's own
+    /// reader did not apply meanwhile, is of a document that is not in the
+    /// feed any more: it was purged, which leaves no change to read. Those
+    /// rows are removed, and the number of them is returned.
+    pub async fn finish_backfill(&self, feed: &str) -> Result<usize, EngineError> {
+        let position = self
+            .backfill(feed)
+            .await?
+            .ok_or_else(|| EngineError::Data(format!("feed {feed} has no backfill")))?;
+        let purged = self.unseen(feed).await?;
+        // They are applied as deletions of documents of any revision. A
+        // change the feed's own reader made to one of them in the meantime
+        // is newer than that, and is kept.
+        for ids in purged.chunks(500) {
+            let changes = ids
+                .iter()
+                .map(|id| DocChange {
+                    id: id.clone(),
+                    rev: "0-purged".into(),
+                    deleted: true,
+                    doc: serde_json::json!({"_id": id, "_deleted": true}),
+                })
+                .collect();
+            let batch = Batch {
+                seq: position.clone(),
+                changes,
+            };
+            self.apply(feed, &batch, Pass::Backfill).await?;
+        }
         let _guard = self.lock.lock().await;
         let tx = self.conn.transaction().await?;
         tx.execute(
@@ -547,7 +606,34 @@ impl Engine {
         tx.execute("DELETE FROM live WHERE feed = ?1", params![feed])
             .await?;
         tx.commit().await?;
-        Ok(())
+        Ok(purged.len())
+    }
+
+    /// The ids of the stored rows of a feed that no change was read for
+    /// while its job ran.
+    async fn unseen(&self, feed: &str) -> Result<Vec<String>, EngineError> {
+        let _guard = self.lock.lock().await;
+        let mut ids = std::collections::BTreeSet::new();
+        for source in self.config.sources_of(feed) {
+            let mine = match source.shared() {
+                true => format!("feed = '{feed}' AND "),
+                false => String::new(),
+            };
+            let mut rows = self
+                .conn
+                .query(
+                    &format!(
+                        "SELECT _id FROM {} WHERE {mine}_id NOT IN (SELECT id FROM live WHERE feed = ?1)",
+                        feed_table(&source.id)
+                    ),
+                    params![feed],
+                )
+                .await?;
+            while let Some(row) = rows.next().await? {
+                ids.insert(row.get::<String>(0)?);
+            }
+        }
+        Ok(ids.into_iter().collect())
     }
 
     /// The two sources of a join view.
@@ -651,6 +737,13 @@ impl Engine {
         match pass {
             // Newer than what the batch holds, or the same: already applied.
             Pass::Backfill => {
+                // What the job has read counts as seen, for finding what was purged.
+                tx.execute(
+                    "INSERT INTO live (feed, id, gen) SELECT ?1, _id, -1 FROM _docs WHERE true
+                     ON CONFLICT (feed, id) DO NOTHING",
+                    params![feed_id],
+                )
+                .await?;
                 tx.execute(
                     "DELETE FROM _docs WHERE EXISTS (
                          SELECT 1 FROM live WHERE feed = ?1 AND id = _docs._id AND gen >= _docs._gen)",
@@ -1265,6 +1358,16 @@ fn added_columns(stored: &str, current: &str) -> Option<Vec<String>> {
 
 /// Whether the changes of a source reach the view: it reads the source, or
 /// joins it.
+/// Whether a view may use a field of a source: its definition has the name
+/// of the field, or of the field as a right side of a join, as a word. It
+/// can say yes for a name that only looks like it, and never no for a use.
+fn mentions(view: &View, source: &str, field: &str) -> bool {
+    let right = format!("{source}__{field}");
+    view.definition()
+        .split(|c: char| !(c.is_alphanumeric() || c == '_'))
+        .any(|word| word == field || word == right || word.ends_with(&format!("__{field}")))
+}
+
 fn reads(view: &View, source: &str) -> bool {
     view.source == source || view.join.as_ref().is_some_and(|j| j.source == source)
 }
