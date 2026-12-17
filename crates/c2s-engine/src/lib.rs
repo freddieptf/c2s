@@ -17,7 +17,8 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use c2s_core::{
-    quote_ident, Batch, Change, Column, ColumnType, DocChange, Sink, SinkError, Value, ViewSchema,
+    quote_ident, Batch, Change, Column, ColumnType, DocChange, Sink, SinkError, Status, Value,
+    ViewSchema,
 };
 use config::{Config, Source, View, ViewKind};
 use libsql::{params, Builder, Connection};
@@ -71,6 +72,7 @@ pub struct Engine {
     retry: (Duration, Duration),
     /// About how many changed rows go to a sink in one call.
     max_rows: usize,
+    status: Arc<Status>,
 }
 
 fn sqlite_type(ty: ColumnType) -> &'static str {
@@ -136,6 +138,10 @@ impl Engine {
                  PRIMARY KEY (feed, id)) WITHOUT ROWID;",
         )
         .await?;
+        let status = Arc::new(Status::new(
+            config.feeds.iter().map(|f| f.id.as_str()),
+            config.sinks.iter().map(|s| s.id.as_str()),
+        ));
         let mut engine = Engine {
             conn,
             config,
@@ -143,6 +149,7 @@ impl Engine {
             notify: watch::channel(0).0,
             retry: (Duration::from_secs(1), Duration::from_secs(60)),
             max_rows: 10_000,
+            status,
         };
         engine.keep_column_order().await?;
         engine.set_up().await?;
@@ -160,6 +167,12 @@ impl Engine {
     pub fn with_max_rows(mut self, max_rows: usize) -> Self {
         self.max_rows = max_rows;
         self
+    }
+
+    /// What the process reports about itself. The readers and the sinks'
+    /// workers write to it.
+    pub fn status(&self) -> Arc<Status> {
+        self.status.clone()
     }
 
     pub fn config(&self) -> &Config {
@@ -946,6 +959,7 @@ impl Engine {
                 let (batch, rows) = self.snapshot(view, &schema).await?;
                 if batch > 0 {
                     sink.apply(&schema, batch, &rows).await?;
+                    self.status.sink_sent(sink_id, rows.len());
                     self.ack(sink_id, &view.name, batch).await?;
                     position = batch;
                     sent = true;
@@ -956,6 +970,7 @@ impl Engine {
                 .await?
             {
                 sink.apply(&schema, batch, &changes).await?;
+                self.status.sink_sent(sink_id, changes.len());
                 self.ack(sink_id, &view.name, batch).await?;
                 position = batch;
                 sent = true;
@@ -1087,6 +1102,84 @@ impl Engine {
         Ok(())
     }
 
+    /// How much is stored and what each sink is owed, for the metrics.
+    pub async fn metrics(&self) -> Result<Metrics, EngineError> {
+        let _guard = self.lock.lock().await;
+        let mut metrics = Metrics {
+            batch: self
+                .meta("batch")
+                .await?
+                .map_or(0, |b| b.parse().unwrap_or(0)),
+            ..Metrics::default()
+        };
+        for source in &self.config.sources {
+            let sql = format!("SELECT COUNT(*) FROM {}", feed_table(&source.id));
+            let rows = count(&self.conn, &sql).await?;
+            metrics.sources.push((source.id.clone(), rows as u64));
+        }
+        for view in &self.config.views {
+            let table = view_table(&view.name);
+            let rows = count(&self.conn, &format!("SELECT COUNT(*) FROM {table}")).await? as u64;
+            let (_, queued) = self.outbox_after(&view.name, 0).await?;
+            metrics.views.push((view.name.clone(), rows));
+            metrics.outbox.push((view.name.clone(), queued));
+            for sink in &view.sinks {
+                let acked = self.acked(sink, &view.name).await?;
+                let pruned = self.pruned_unlocked(&view.name).await?;
+                let (batches, changes) = self.outbox_after(&view.name, acked).await?;
+                // Changes it needs were dropped, so it gets the whole view.
+                let rows = if acked < pruned { rows } else { changes };
+                metrics.owed.push(Owed {
+                    sink: sink.clone(),
+                    view: view.name.clone(),
+                    batches,
+                    rows,
+                });
+            }
+        }
+        Ok(metrics)
+    }
+
+    async fn acked(&self, sink: &str, view: &str) -> Result<u64, EngineError> {
+        let mut rows = self
+            .conn
+            .query(
+                "SELECT batch FROM acks WHERE sink = ?1 AND view = ?2",
+                params![sink, view],
+            )
+            .await?;
+        Ok(match rows.next().await? {
+            Some(row) => row.get::<i64>(0)? as u64,
+            None => 0,
+        })
+    }
+
+    async fn pruned_unlocked(&self, view: &str) -> Result<u64, EngineError> {
+        let mut rows = self
+            .conn
+            .query("SELECT upto FROM pruned WHERE view = ?1", params![view])
+            .await?;
+        Ok(match rows.next().await? {
+            Some(row) => row.get::<i64>(0)? as u64,
+            None => 0,
+        })
+    }
+
+    /// The batches of a view's outbox after `batch`, and their rows.
+    async fn outbox_after(&self, view: &str, batch: u64) -> Result<(u64, u64), EngineError> {
+        let mut rows = self
+            .conn
+            .query(
+                "SELECT COUNT(DISTINCT batch), COUNT(*) FROM outbox WHERE view = ?1 AND batch > ?2",
+                params![view, batch as i64],
+            )
+            .await?;
+        Ok(match rows.next().await? {
+            Some(row) => (row.get::<i64>(0)? as u64, row.get::<i64>(1)? as u64),
+            None => (0, 0),
+        })
+    }
+
     /// How many rows wait in the outbox, for diagnosis and tests.
     pub async fn outbox_len(&self) -> Result<u64, EngineError> {
         let _guard = self.lock.lock().await;
@@ -1107,9 +1200,15 @@ impl Engine {
         let engine = self.clone();
         let mut batches = self.notify.subscribe();
         tokio::spawn(async move {
+            // Says so if the worker ends, by returning or by a panic.
+            let _ending = Ending {
+                status: engine.status.clone(),
+                sink: sink_id.clone(),
+            };
             let (initial, max) = engine.retry;
             let mut pause = initial;
             while let Err(error) = engine.prepare_sink(&sink_id, &*sink).await {
+                engine.status.sink_failed(&sink_id);
                 log::error!("sink {sink_id}: cannot prepare, retrying in {pause:?}: {error}");
                 tokio::time::sleep(pause).await;
                 pause = (pause * 2).min(max);
@@ -1121,12 +1220,14 @@ impl Engine {
                 batches.borrow_and_update();
                 match engine.deliver(&sink_id, &*sink).await {
                     Ok(_) => {
+                        engine.status.sink_current(&sink_id);
                         pause = initial;
                         if batches.changed().await.is_err() {
                             return;
                         }
                     }
                     Err(error) => {
+                        engine.status.sink_failed(&sink_id);
                         log::warn!(
                             "sink {sink_id}: delivery failed, retrying in {pause:?}: {error}"
                         );
@@ -1137,6 +1238,43 @@ impl Engine {
             }
         })
     }
+}
+
+/// Marks a sink's worker as stopped when it is dropped.
+struct Ending {
+    status: Arc<Status>,
+    sink: String,
+}
+
+impl Drop for Ending {
+    fn drop(&mut self) {
+        self.status.sink_stopped(&self.sink);
+    }
+}
+
+/// How much the engine holds, for the metrics.
+#[derive(Debug, Default)]
+pub struct Metrics {
+    /// The number of the latest batch.
+    pub batch: u64,
+    /// Rows stored per source.
+    pub sources: Vec<(String, u64)>,
+    /// Rows per view.
+    pub views: Vec<(String, u64)>,
+    /// Rows waiting in the outbox per view, for any sink.
+    pub outbox: Vec<(String, u64)>,
+    /// What each sink is owed for each of its views.
+    pub owed: Vec<Owed>,
+}
+
+#[derive(Debug, PartialEq)]
+pub struct Owed {
+    pub sink: String,
+    pub view: String,
+    /// Batches with changes to this view that the sink has not taken.
+    pub batches: u64,
+    /// Changed rows in them, or all the rows of the view when the sink has to start again.
+    pub rows: u64,
 }
 
 fn decode_row(text: &str) -> Result<Vec<Value>, EngineError> {

@@ -1,6 +1,6 @@
 use std::{env, fs, process::ExitCode, sync::Arc};
 
-use c2s_core::Sink;
+use c2s_core::{Sink, Status};
 use c2s_engine::config::{Config, Feed, SinkKind};
 use c2s_engine::Engine;
 #[cfg(feature = "duckdb")]
@@ -14,6 +14,8 @@ use log::{error, info};
 use tokio::task::JoinSet;
 
 mod cli;
+mod http;
+mod report;
 
 async fn open_sink(kind: &SinkKind) -> Result<Arc<dyn Sink>, String> {
     match kind {
@@ -72,6 +74,18 @@ async fn run() -> Result<(), String> {
     }
 
     let mut tasks = JoinSet::new();
+    if let Some(page) = &config.http {
+        let listener = tokio::net::TcpListener::bind(page.listen)
+            .await
+            .map_err(|e| format!("http: cannot listen on {}: {e}", page.listen))?;
+        let monitor = Arc::new(http::Monitor {
+            engine: engine.clone(),
+            status: engine.status(),
+            limits: page.limits,
+            wait: report::ENGINE_WAIT,
+        });
+        tasks.spawn(http::serve(listener, monitor));
+    }
     for feed in &config.feeds {
         tasks.spawn(follow(engine.clone(), feed.clone()));
         if let Some(since) = engine.backfill(&feed.id).await.map_err(|e| e.to_string())? {
@@ -101,7 +115,9 @@ async fn follow(engine: Arc<Engine>, feed: Feed) -> Result<(), String> {
         .await
         .map_err(|e| e.to_string())?
         .unwrap_or_else(|| "0".into());
-    let (mut batches, _task) = reader(&feed)?.spawn(since.clone(), 2);
+    let status: Arc<Status> = engine.status();
+    let source = reader(&feed)?.report(status.clone(), &id);
+    let (mut batches, _task) = source.spawn(since.clone(), 2);
     info!("feed {id} starts at {since}");
     while let Some(batch) = batches.recv().await {
         let count = batch.changes.len();
@@ -111,6 +127,7 @@ async fn follow(engine: Arc<Engine>, feed: Feed) -> Result<(), String> {
             .apply_batch(&id, &batch)
             .await
             .map_err(|e| format!("feed {id}: {e}"))?;
+        status.feed_applied(&id, count);
         info!("feed {id}: applied {count} changes as batch {number}");
     }
     Err(format!("feed {id}: the source stopped"))
@@ -120,7 +137,9 @@ async fn follow(engine: Arc<Engine>, feed: Feed) -> Result<(), String> {
 /// next to the reader that follows it.
 async fn read_again(engine: Arc<Engine>, feed: Feed, since: String) -> Result<(), String> {
     let id = feed.id.clone();
+    let status = engine.status();
     let (mut batches, _task) = reader(&feed)?.spawn_to_end(since.clone(), 2);
+    status.backfill_started(&id);
     info!("feed {id}: reading it again from {since}, next to the reader that follows it");
     while let Some(batch) = batches.recv().await {
         let count = batch.changes.len();
@@ -128,12 +147,14 @@ async fn read_again(engine: Arc<Engine>, feed: Feed, since: String) -> Result<()
             .apply_backfill(&id, &batch)
             .await
             .map_err(|e| format!("feed {id}: {e}"))?;
+        status.backfill_read(&id, count);
         info!("feed {id}: read {count} documents again");
     }
     let purged = engine
         .finish_backfill(&id)
         .await
         .map_err(|e| format!("feed {id}: {e}"))?;
+    status.backfill_ended(&id);
     if purged > 0 {
         info!("feed {id}: removed {purged} documents that are no longer in the database");
     }

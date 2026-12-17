@@ -14,6 +14,15 @@ pub struct Config {
     pub sources: Vec<Source>,
     pub sinks: Vec<SinkConfig>,
     pub views: Vec<View>,
+    /// Where to serve health checks and metrics, if anywhere.
+    pub http: Option<Http>,
+}
+
+/// The health and metrics page.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Http {
+    pub listen: std::net::SocketAddr,
+    pub limits: c2s_core::Limits,
 }
 
 /// One stream of changes from CouchDB. It may carry several types of
@@ -319,6 +328,46 @@ struct RawConfig {
     #[serde(default)]
     sinks: Vec<RawSink>,
     views: Vec<RawView>,
+    #[serde(default)]
+    http: Option<RawHttp>,
+}
+
+/// An address alone, or the address with the limits.
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum RawHttp {
+    Listen(String),
+    Full(RawHttpFull),
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawHttpFull {
+    listen: String,
+    max_pending: Option<u64>,
+    /// Seconds.
+    stuck_after: Option<u64>,
+}
+
+fn http(raw: RawHttp) -> Result<Http, String> {
+    let (listen, max_pending, stuck_after) = match raw {
+        RawHttp::Listen(listen) => (listen, None, None),
+        RawHttp::Full(full) => (full.listen, full.max_pending, full.stuck_after),
+    };
+    let listen = listen
+        .parse()
+        .map_err(|_| format!("http: `{listen}` is not an address like 127.0.0.1:9090"))?;
+    let mut limits = c2s_core::Limits::default();
+    if let Some(max) = max_pending {
+        limits.max_pending = max;
+    }
+    if let Some(seconds) = stuck_after {
+        if seconds == 0 {
+            return Err("http: `stuck_after` is in seconds, and has to be above 0".into());
+        }
+        limits.stuck_after = std::time::Duration::from_secs(seconds);
+    }
+    Ok(Http { listen, limits })
 }
 
 fn default_state() -> String {
@@ -543,6 +592,7 @@ impl Config {
             sources,
             sinks,
             views,
+            http: raw.http.map(http).transpose()?,
         })
     }
 

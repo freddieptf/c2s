@@ -1,0 +1,27 @@
+# Health checks and metrics. With `http`, c2s serves /healthz, /readyz and
+# /metrics (Prometheus text format) on that address. See "Health and metrics"
+# in the README.
+# Run: CONN_STR=<couchdb url> c2s monitoring.yml
+#      curl http://127.0.0.1:9090/readyz
+state: c2s-state.sqlite
+
+http:
+  listen: 127.0.0.1:9090 # the pages have no login: keep this to a trusted network
+  max_pending: 5000 # more changes behind than this is not ready (default 10000)
+  stuck_after: 120 # seconds without progress before a feed or sink counts as stuck (default 300)
+
+sinks:
+  - {id: local, type: sqlite, path: out.sqlite}
+
+feeds:
+  - id: main
+    selector: '{ "selector": { "_id": { "$gt": null } } }'
+    sources:
+      - id: item
+        where: doc->>'type' = 'item'
+        fields:
+          - {name: id, expr: "doc->>'_id'", type: text}
+          - {name: label, expr: "doc->>'label'", type: text}
+
+views:
+  - {name: item, from: item, key: [id]}

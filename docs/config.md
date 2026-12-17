@@ -10,6 +10,15 @@ The examples are in [`examples/`](../examples). Copy one to `stream.yml` (ignore
 | `sinks` | Output sinks. |
 | `feeds` | What to read from CouchDB. |
 | `views` | Tables to maintain. |
+| `http` | Optional. Where to serve health checks and metrics, as `127.0.0.1:9090` or as the keys below. Without it, no port is opened. |
+
+**`http`**
+
+| Key | Meaning |
+|---|---|
+| `listen` | Required in the long form. An address and port, such as `127.0.0.1:9090` or `[::1]:9090`. Use `0.0.0.0` only on a network you trust: the pages have no login. |
+| `max_pending` | A feed that is more than this many changes behind is not ready. Default 10000. |
+| `stuck_after` | Seconds. A feed with no answer from CouchDB and no batch applied for this long, or a sink that is owed rows and has taken none for this long, is stuck, and the process is not ready. A feed with nothing new gets another 30 seconds, the time CouchDB holds a request open. Default 300. |
 
 **`sinks[]`**
 

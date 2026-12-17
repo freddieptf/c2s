@@ -677,3 +677,43 @@ async fn following_the_feed_still_waits_for_changes() {
     assert_eq!(request.query["feed"], "longpoll");
     assert!(request.query.contains_key("timeout"));
 }
+
+#[tokio::test]
+async fn it_tells_how_far_behind_the_feed_is_and_when_requests_fail() {
+    let couch = FakeCouch::start().await;
+    couch.reply(503, json!({"error": "unavailable"}));
+    couch.reply(
+        200,
+        json!({"last_seq": "1-a", "results": [row("a", "1-a")], "pending": 41}),
+    );
+    couch.reply(200, json!({"last_seq": "1-a", "results": [], "pending": 0}));
+    let status = Arc::new(Status::new(["f"], []));
+    let source = CouchSource::new(&couch.url(""), SELECTOR)
+        .unwrap()
+        .timing(fast())
+        .report(status.clone(), "f");
+    let (mut batches, _task) = source.spawn("0".into(), 1);
+    batches.recv().await.unwrap();
+
+    let feed = status.feeds().remove(0).1;
+    assert_eq!(feed.errors, 1);
+    assert_eq!(feed.pending, Some(41));
+    assert!(!feed.failing && feed.last_poll.is_some());
+
+    // The next answer, with nothing left, is told as well.
+    let wait = async {
+        while status.feeds()[0].1.pending != Some(0) {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    };
+    tokio::time::timeout(Duration::from_secs(5), wait)
+        .await
+        .unwrap();
+}
+
+#[test]
+fn a_changes_answer_without_pending_is_still_read() {
+    let body = json!({"last_seq": "1-a", "results": []}).to_string();
+    let (batch, pending) = parse_with_pending(body.as_bytes()).unwrap();
+    assert_eq!((batch.seq.as_str(), pending), ("1-a", None));
+}

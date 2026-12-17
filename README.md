@@ -48,9 +48,36 @@ The address of a server, and the credentials for it, are never written in the co
 
 For least privilege, give c2s a CouchDB user that can only read the databases it follows, and a Postgres role that can only create and write in its own schema.
 
+## Health and metrics
+
+Set `http: 127.0.0.1:9090` in the config and c2s serves three pages there. Without it, no port is opened.
+
+| Page | Answers |
+|---|---|
+| `/healthz` | 200 while the engine answers and every sink's worker is running, 503 otherwise. Fit for a liveness probe. |
+| `/readyz` | 200 once every feed has been read and is at most `max_pending` changes behind, and no sink is stuck. 503 with the reasons otherwise, such as `sink warehouse has 1200 rows waiting and has taken none for 312s`. A backfill running does not make it unready. |
+| `/metrics` | The Prometheus text format. |
+
+The metrics, all prefixed `c2s_`:
+
+| Metric | Labels | Meaning |
+|---|---|---|
+| `feed_pending_changes` | `feed` | Changes CouchDB had left after its last answer, which is how far behind the feed is. |
+| `feed_documents_total`, `feed_batches_total` | `feed` | Applied from the feed. |
+| `feed_errors_total`, `feed_failing` | `feed` | Failed requests to CouchDB, and whether the last one failed. |
+| `feed_last_answer_seconds`, `feed_last_apply_seconds` | `feed` | Time since CouchDB answered, and since a batch was applied. |
+| `feed_backfill_running`, `feed_backfill_documents` | `feed` | The job that reads a feed again, and how far it has got. |
+| `sink_rows_total`, `sink_failures_total`, `sink_failing` | `sink` | Rows taken, deliveries that failed, and whether the last one did. |
+| `sink_stuck`, `sink_current_seconds` | `sink` | Owed rows and nothing taken for too long, and time since the sink last had everything. |
+| `sink_owed_rows`, `sink_owed_batches` | `sink`, `view` | What a sink has not taken yet. |
+| `source_rows`, `view_rows`, `outbox_rows` | `source` or `view` | What is stored and what is kept for slow sinks. |
+| `ready`, `batch`, `uptime_seconds`, `build_info` | | The process. |
+
+The pages carry counts and times, never addresses, passwords or documents. They have no login, so bind them to a loopback address or a network that only your monitor can reach. The limits are in [`docs/config.md`](docs/config.md#http).
+
 ## Config
 
-Copy an example from [`examples/`](examples) to `stream.yml` (ignored by git) and edit it. [`full.yml`](examples/full.yml) shows every kind of key. The others are short and each shows one thing: [`minimal.yml`](examples/minimal.yml), [`aggregates.yml`](examples/aggregates.yml), [`join.yml`](examples/join.yml), [`two-databases.yml`](examples/two-databases.yml), [`postgres-and-duckdb.yml`](examples/postgres-and-duckdb.yml) and [`secure-connections.yml`](examples/secure-connections.yml). [`docs/config.md`](docs/config.md) describes every key, joins and aggregates, and which changes can be made once state exists.
+Copy an example from [`examples/`](examples) to `stream.yml` (ignored by git) and edit it. [`full.yml`](examples/full.yml) shows every kind of key. The others are short and each shows one thing: [`minimal.yml`](examples/minimal.yml), [`aggregates.yml`](examples/aggregates.yml), [`join.yml`](examples/join.yml), [`two-databases.yml`](examples/two-databases.yml), [`postgres-and-duckdb.yml`](examples/postgres-and-duckdb.yml) and [`secure-connections.yml`](examples/secure-connections.yml) and [`monitoring.yml`](examples/monitoring.yml). [`docs/config.md`](docs/config.md) describes every key, joins and aggregates, and which changes can be made once state exists.
 
 ## Limits
 

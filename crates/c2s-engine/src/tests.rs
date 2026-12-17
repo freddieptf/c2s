@@ -1128,7 +1128,7 @@ async fn every_example_config_is_valid() {
             found += 1;
         }
     }
-    assert!(found >= 6, "{found}");
+    assert!(found >= 8, "{found}");
 }
 
 #[test]
@@ -2712,4 +2712,194 @@ async fn a_job_that_reads_everything_removes_nothing() {
     .await;
     assert_eq!(h.engine.finish_backfill("all").await.unwrap(), 0);
     assert_eq!(h.engine.view_rows("item_rows").await.unwrap().len(), 4);
+}
+
+// ---- what the engine reports about itself ----
+
+#[tokio::test]
+async fn metrics_say_what_is_stored_and_what_each_sink_is_owed() {
+    let mut h = Harness::new(&[ITEMS, BY_MONTH]).await;
+    h.run(&[Put("a", ALPHA, JAN), Put("b", BETA, FEB)]).await;
+    let metrics = h.engine.metrics().await.unwrap();
+    assert_eq!(metrics.sources, [("item".to_string(), 2)]);
+    assert!(metrics.views.contains(&("items".to_string(), 2)));
+    assert_eq!(metrics.batch, 1);
+    // Both sinks have it all.
+    assert!(metrics.owed.iter().all(|o| o.rows == 0 && o.batches == 0));
+    assert_eq!(metrics.outbox.iter().map(|(_, n)| n).sum::<u64>(), 0);
+
+    h.a.set_down(true);
+    h.push(&[Put("c", ALPHA, JAN)]).await;
+    h.push(&[Put("d", ALPHA, FEB)]).await;
+    let metrics = h.engine.metrics().await.unwrap();
+    let behind = |sink: &str, view: &str| {
+        metrics
+            .owed
+            .iter()
+            .find(|o| o.sink == sink && o.view == view)
+            .map(|o| (o.batches, o.rows))
+            .unwrap()
+    };
+    // Sink a has not taken the two batches, sink b has not either as yet.
+    assert_eq!(behind("a", "items"), (2, 2));
+    assert!(metrics.outbox.iter().any(|(v, n)| v == "items" && *n == 2));
+    h.engine.deliver("b", &*h.b).await.unwrap();
+    let metrics = h.engine.metrics().await.unwrap();
+    assert_eq!(
+        metrics
+            .owed
+            .iter()
+            .find(|o| o.sink == "b" && o.view == "by_month")
+            .map(|o| o.rows),
+        Some(0)
+    );
+    h.a.set_down(false);
+    h.deliver().await;
+    assert!(h
+        .engine
+        .metrics()
+        .await
+        .unwrap()
+        .owed
+        .iter()
+        .all(|o| o.rows == 0));
+}
+
+#[tokio::test]
+async fn a_sink_that_must_start_again_is_owed_the_whole_view() {
+    let mut h = Harness::new(&[ITEMS]).await;
+    h.run(&[Put("a", ALPHA, JAN), Put("b", BETA, FEB)]).await;
+    // A sink that was added to the view later, with its changes pruned.
+    let owed = h.engine.metrics().await.unwrap().owed;
+    assert!(owed.iter().all(|o| o.rows == 0));
+    let engine = &h.engine;
+    engine
+        .conn
+        .execute("DELETE FROM acks WHERE sink = 'a'", ())
+        .await
+        .unwrap();
+    engine
+        .conn
+        .execute("UPDATE pruned SET upto = 5 WHERE view = 'items'", ())
+        .await
+        .unwrap();
+    let owed = engine.metrics().await.unwrap().owed;
+    let a = owed
+        .iter()
+        .find(|o| o.sink == "a" && o.view == "items")
+        .unwrap();
+    assert_eq!(a.rows, 2);
+}
+
+#[tokio::test]
+async fn delivery_reports_rows_sent_failures_and_catching_up() {
+    let mut h = Harness::new(&[ITEMS]).await;
+    let status = h.engine.status();
+    h.a.set_down(true);
+    h.push(&[Put("a", ALPHA, JAN), Put("b", BETA, FEB)]).await;
+    // Run the worker the way the process does.
+    let worker = h.engine.spawn_delivery("a".into(), h.a.clone());
+    let wait = async {
+        while status
+            .sinks()
+            .iter()
+            .find(|(id, _)| id == "a")
+            .unwrap()
+            .1
+            .failures
+            == 0
+        {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    };
+    tokio::time::timeout(Duration::from_secs(5), wait)
+        .await
+        .unwrap();
+    let sink = status
+        .sinks()
+        .into_iter()
+        .find(|(id, _)| id == "a")
+        .unwrap()
+        .1;
+    assert!(sink.failing && sink.last_ok.is_none() && sink.rows == 0);
+
+    h.a.set_down(false);
+    let wait = async {
+        while status
+            .sinks()
+            .iter()
+            .find(|(id, _)| id == "a")
+            .unwrap()
+            .1
+            .last_ok
+            .is_none()
+        {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    };
+    tokio::time::timeout(Duration::from_secs(10), wait)
+        .await
+        .unwrap();
+    let sink = status
+        .sinks()
+        .into_iter()
+        .find(|(id, _)| id == "a")
+        .unwrap()
+        .1;
+    assert!(!sink.failing && sink.rows == 2, "{sink:?}");
+    assert!(!sink.stopped);
+
+    // A worker that ends says so.
+    worker.abort();
+    let _ = worker.await;
+    let wait = async {
+        while !status
+            .sinks()
+            .iter()
+            .find(|(id, _)| id == "a")
+            .unwrap()
+            .1
+            .stopped
+        {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    };
+    tokio::time::timeout(Duration::from_secs(5), wait)
+        .await
+        .unwrap();
+}
+
+#[test]
+fn the_http_page_is_off_unless_asked_for() {
+    let text = types_yaml(":memory:", "", "");
+    assert_eq!(Config::parse(&text).unwrap().http, None);
+
+    let short = format!("http: 127.0.0.1:9090\n{text}");
+    let page = Config::parse(&short).unwrap().http.unwrap();
+    assert_eq!(page.listen.to_string(), "127.0.0.1:9090");
+    assert_eq!(page.limits, c2s_core::Limits::default());
+
+    let full =
+        format!("http:\n  listen: '[::1]:8080'\n  max_pending: 50\n  stuck_after: 30\n{text}");
+    let page = Config::parse(&full).unwrap().http.unwrap();
+    assert_eq!(page.listen.to_string(), "[::1]:8080");
+    assert_eq!(page.limits.max_pending, 50);
+    assert_eq!(page.limits.stuck_after, Duration::from_secs(30));
+}
+
+#[test]
+fn a_bad_http_setting_is_refused() {
+    let text = types_yaml(":memory:", "", "");
+    for bad in [
+        "http: localhost",
+        "http: 9090",
+        "http: {listen: '127.0.0.1:1', stuck_after: 0}",
+        "http: {listen: '127.0.0.1:1', unknown: 1}",
+        "http: {max_pending: 1}",
+    ] {
+        let error = Config::parse(&format!("{bad}\n{text}")).unwrap_err();
+        assert!(!error.is_empty(), "{bad}");
+    }
+    let error = Config::parse(&format!("http: localhost\n{text}")).unwrap_err();
+    assert!(error.contains("127.0.0.1:9090"), "{error}");
 }

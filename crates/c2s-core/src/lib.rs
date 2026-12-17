@@ -10,8 +10,10 @@
 
 pub mod contract;
 pub mod secret;
+pub mod status;
 
 pub use secret::{Connection, Endpoint, Resolved, Secret, SecretRef, TlsFiles};
+pub use status::{FeedState, Limits, SinkState, Status};
 
 /// One changed document, as the source delivers it.
 #[derive(Clone, Debug, PartialEq)]

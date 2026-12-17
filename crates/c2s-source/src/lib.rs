@@ -1,9 +1,10 @@
 //! Reads changes, with their documents, from a CouchDB `_changes` feed.
 
 use std::fmt;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use c2s_core::{Batch, Connection, DocChange, Resolved, TlsFiles};
+use c2s_core::{Batch, Connection, DocChange, Resolved, Status, TlsFiles};
 use log::{error, warn};
 use percent_encoding::percent_decode_str;
 use reqwest::{Client, Url};
@@ -108,6 +109,8 @@ pub struct CouchSource {
     selector: String,
     limit: u32,
     timing: Timing,
+    /// Where to tell how the feed is doing, and under what name.
+    report: Option<(Arc<Status>, String)>,
 }
 
 /// Shows the address without credentials.
@@ -155,6 +158,7 @@ impl CouchSource {
             selector: selector.to_string(),
             limit: 256,
             timing: Timing::default(),
+            report: None,
         })
     }
 
@@ -173,6 +177,7 @@ impl CouchSource {
             selector: selector.to_string(),
             limit: 256,
             timing: Timing::default(),
+            report: None,
         })
     }
 
@@ -190,6 +195,25 @@ impl CouchSource {
         match read {
             Ok(target) => *self.target.lock().unwrap() = target,
             Err(error) => warn!("cannot read the connection again, keeping the old one: {error}"),
+        }
+    }
+
+    /// Has the reader tell `status` how the feed `feed` is doing: when it was
+    /// last answered, how many changes are left, and when a request fails.
+    pub fn report(mut self, status: Arc<Status>, feed: &str) -> Self {
+        self.report = Some((status, feed.to_string()));
+        self
+    }
+
+    fn answered(&self, pending: Option<u64>) {
+        if let Some((status, feed)) = &self.report {
+            status.feed_polled(feed, pending);
+        }
+    }
+
+    fn failed(&self) {
+        if let Some((status, feed)) = &self.report {
+            status.feed_failed(feed);
         }
     }
 
@@ -259,7 +283,9 @@ impl CouchSource {
                 detail: error_detail(&body),
             });
         }
-        parse(&body)
+        let (batch, pending) = parse_with_pending(&body)?;
+        self.answered(pending);
+        Ok(batch)
     }
 
     /// Reads the changes after `since` up to where the feed ends now, in the
@@ -286,6 +312,7 @@ impl CouchSource {
                         }
                     }
                     Err(err) => {
+                        self.failed();
                         warn!("changes request failed, retrying in {backoff:?}: {err}");
                         tokio::time::sleep(backoff).await;
                         backoff = (backoff * 2).min(self.timing.retry_max);
@@ -322,6 +349,7 @@ impl CouchSource {
                         }
                     }
                     Err(err) => {
+                        self.failed();
                         warn!("changes request failed, retrying in {backoff:?}: {err}");
                         tokio::time::sleep(backoff).await;
                         self.reload();
@@ -381,6 +409,8 @@ enum Seq {
 struct Feed {
     last_seq: Seq,
     results: Vec<Row>,
+    /// How many changes are left after these, when CouchDB says.
+    pending: Option<u64>,
 }
 
 #[derive(Deserialize)]
@@ -398,9 +428,10 @@ struct Rev {
     rev: String,
 }
 
-fn parse(body: &[u8]) -> Result<Batch, SourceError> {
+fn parse_with_pending(body: &[u8]) -> Result<(Batch, Option<u64>), SourceError> {
     let decode = |m: String| SourceError::Decode(m);
     let feed: Feed = serde_json::from_slice(body).map_err(|e| decode(e.to_string()))?;
+    let pending = feed.pending;
     let changes = feed
         .results
         .into_iter()
@@ -428,7 +459,7 @@ fn parse(body: &[u8]) -> Result<Batch, SourceError> {
         Seq::Text(s) => s,
         Seq::Number(n) => n.to_string(),
     };
-    Ok(Batch { seq, changes })
+    Ok((Batch { seq, changes }, pending))
 }
 
 #[cfg(test)]

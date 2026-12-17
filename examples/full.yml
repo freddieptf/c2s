@@ -7,6 +7,11 @@
 # view tables, outbox, positions). Default: c2s-state.sqlite
 state: c2s-state.sqlite
 
+# Health checks and metrics on /healthz, /readyz and /metrics. Leave it out
+# and no port is opened. See "Health and metrics" in the README.
+http:
+  listen: 127.0.0.1:9090
+
 sinks:
   - id: local
     type: sqlite
