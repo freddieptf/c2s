@@ -3,11 +3,17 @@ name = "c2s"
 version.workspace = true
 edition.workspace = true
 
+[features]
+# DuckDB is compiled into the binary, which takes several minutes the first time.
+default = []
+duckdb = ["dep:c2s-sink-duckdb"]
+
 [dependencies]
 c2s-core = { path = "../c2s-core" }
 c2s-engine = { path = "../c2s-engine" }
 c2s-source = { path = "../c2s-source" }
 c2s-sink-sqlite = { path = "../c2s-sink-sqlite" }
+c2s-sink-duckdb = { path = "../c2s-sink-duckdb", optional = true }
 c2s-sink-postgres = { path = "../c2s-sink-postgres" }
 
 env_logger = { workspace = true }

@@ -61,6 +61,9 @@ pub enum SinkKind {
     Sqlite {
         path: String,
     },
+    DuckDb {
+        path: String,
+    },
     /// The connection string is read from the environment variable `url_env`.
     Postgres {
         url_env: String,
@@ -426,6 +429,7 @@ impl Config {
             .into_iter()
             .map(sink)
             .collect::<Result<Vec<_>, String>>()?;
+        duckdb_files_are_apart(&sinks)?;
         let sink_ids: Vec<&str> = sinks.iter().map(|s| s.id.as_str()).collect();
         let views = raw
             .views
@@ -619,6 +623,10 @@ fn sink(raw: RawSink) -> Result<SinkConfig, String> {
             (Some(path), None, None) => SinkKind::Sqlite { path: path.clone() },
             _ => return fail("a sqlite sink takes only `path`"),
         },
+        "duckdb" => match (&raw.path, &raw.url_env, &raw.schema) {
+            (Some(path), None, None) => SinkKind::DuckDb { path: path.clone() },
+            _ => return fail("a duckdb sink takes only `path`"),
+        },
         "postgres" => match (&raw.path, &raw.url_env) {
             (None, Some(url_env)) => SinkKind::Postgres {
                 url_env: url_env.clone(),
@@ -628,11 +636,28 @@ fn sink(raw: RawSink) -> Result<SinkConfig, String> {
         },
         other => {
             return fail(&format!(
-                "unknown type {other:?}, expected sqlite or postgres"
+                "unknown type {other:?}, expected sqlite, duckdb or postgres"
             ))
         }
     };
     Ok(SinkConfig { id: raw.id, kind })
+}
+
+/// A DuckDB file must not be opened twice at once by one process.
+fn duckdb_files_are_apart(sinks: &[SinkConfig]) -> Result<(), String> {
+    let mut paths = std::collections::HashSet::new();
+    for sink in sinks {
+        let SinkKind::DuckDb { path } = &sink.kind else {
+            continue;
+        };
+        if !paths.insert(path) {
+            return Err(format!(
+                "sink {}: another duckdb sink writes {path}",
+                sink.id
+            ));
+        }
+    }
+    Ok(())
 }
 
 /// The right source joined to the left one, and the source the view's

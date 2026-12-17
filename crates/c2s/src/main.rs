@@ -3,6 +3,8 @@ use std::{env, fs, process::ExitCode, sync::Arc};
 use c2s_core::Sink;
 use c2s_engine::config::{Config, SinkKind};
 use c2s_engine::Engine;
+#[cfg(feature = "duckdb")]
+use c2s_sink_duckdb::DuckDbSink;
 use c2s_sink_postgres::PostgresSink;
 use c2s_sink_sqlite::SqliteSink;
 use c2s_source::CouchSource;
@@ -14,6 +16,14 @@ async fn open_sink(kind: &SinkKind) -> Result<Arc<dyn Sink>, String> {
         SinkKind::Sqlite { path } => Ok(Arc::new(
             SqliteSink::open(path).await.map_err(|e| e.to_string())?,
         )),
+        #[cfg(feature = "duckdb")]
+        SinkKind::DuckDb { path } => Ok(Arc::new(
+            DuckDbSink::open(path).await.map_err(|e| e.to_string())?,
+        )),
+        #[cfg(not(feature = "duckdb"))]
+        SinkKind::DuckDb { .. } => {
+            Err("this build has no DuckDB support, build it with the `duckdb` feature".into())
+        }
         SinkKind::Postgres { url_env, schema } => {
             let url = env::var(url_env).map_err(|_| format!("{url_env} is not set"))?;
             Ok(Arc::new(

@@ -16,8 +16,8 @@ The examples are in [`examples/`](../examples). Copy one to `stream.yml` (ignore
 | Key | Meaning |
 |---|---|
 | `id` | Name used by `views[].sinks`. |
-| `type` | `sqlite` or `postgres`. |
-| `path` | `sqlite` only. File to write. |
+| `type` | `sqlite`, `duckdb` or `postgres`. |
+| `path` | `sqlite` and `duckdb` only. File to write. Two `duckdb` sinks cannot share one. |
 | `url_env` | `postgres` only. Name of the environment variable holding the connection URL. |
 | `schema` | `postgres` only. Default `public`. |
 

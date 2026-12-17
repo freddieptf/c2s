@@ -2101,3 +2101,17 @@ async fn a_field_added_to_a_copy_view_is_filled_from_the_stored_rows() {
     assert!(matches!(narrower, Err(EngineError::Changed(_))));
     clean(&state);
 }
+
+#[test]
+fn duckdb_sinks_are_checked() {
+    let with = |sinks: &str| {
+        let yaml = yaml("s.db", &[ITEMS]).replace("sinks:\n", &format!("sinks:\n{sinks}"));
+        Config::parse(&yaml)
+    };
+    let one = "  - {id: d, type: duckdb, path: d.duckdb}\n";
+    assert!(with(one).is_ok());
+    let twice = format!("{one}  - {{id: e, type: duckdb, path: d.duckdb}}\n");
+    assert!(with(&twice).unwrap_err().contains("another duckdb sink"));
+    let url = "  - {id: d, type: duckdb, url_env: X}\n";
+    assert!(with(url).unwrap_err().contains("takes only `path`"));
+}

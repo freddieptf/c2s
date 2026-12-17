@@ -4,3 +4,5 @@
 *.sqlite-shm
 *.sqlite-journal
 stream.yml
+*.duckdb
+*.duckdb.wal
