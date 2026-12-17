@@ -10,3 +10,5 @@ futures = { workspace = true }
 log = { workspace = true }
 tokio = { workspace = true }
 tokio-postgres = { workspace = true }
+postgres-native-tls = { workspace = true }
+native-tls = { workspace = true }

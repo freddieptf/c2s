@@ -13,7 +13,7 @@ CouchDB _changes ─▶ source ─▶ engine ─▶ outbox ─▶ sinks
 |---|---|---|---|
 | SQLite | `sqlite` | A file | Can be read while c2s runs. |
 | DuckDB | `duckdb` | A file (needs `--features duckdb` when building) | Can be queried between batches. While another process holds the file open, c2s cannot write it and retries. The file has to be free when c2s starts. |
-| Postgres | `postgres` | A schema in a database | The connection is not encrypted. |
+| Postgres | `postgres` | A schema in a database | Uses TLS when the server offers it, and opens the connection again if it is lost. |
 
 Each view becomes a table with the view's name. A sink keeps its own position, so sinks can be mixed, and one that is down catches up later without holding up the others. Their keys are listed in [`docs/config.md`](docs/config.md).
 
@@ -31,9 +31,7 @@ Copy [`examples/full.yml`](examples/full.yml) to `stream.yml` (ignored by git) a
 
 ## Limits
 
-- Postgres connections are not encrypted and do not reconnect.
 - A value a sink rejects stalls that view for that sink until the data is fixed.
-- Because selectors also match deletions, every deleted document in the database reaches c2s, whatever its type. Those for documents c2s never stored change nothing.
 
 ## Build
 

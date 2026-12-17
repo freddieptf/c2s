@@ -24,10 +24,14 @@ async fn open_sink(kind: &SinkKind) -> Result<Arc<dyn Sink>, String> {
         SinkKind::DuckDb { .. } => {
             Err("this build has no DuckDB support, build it with the `duckdb` feature".into())
         }
-        SinkKind::Postgres { url_env, schema } => {
+        SinkKind::Postgres {
+            url_env,
+            schema,
+            ca_file,
+        } => {
             let url = env::var(url_env).map_err(|_| format!("{url_env} is not set"))?;
             Ok(Arc::new(
-                PostgresSink::connect(&url, schema)
+                PostgresSink::connect(&url, schema, ca_file.as_deref())
                     .await
                     .map_err(|e| e.to_string())?,
             ))

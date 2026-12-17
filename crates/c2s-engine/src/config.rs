@@ -68,6 +68,8 @@ pub enum SinkKind {
     Postgres {
         url_env: String,
         schema: String,
+        /// A PEM file of certificates to trust besides the system's.
+        ca_file: Option<String>,
     },
 }
 
@@ -365,6 +367,7 @@ struct RawSink {
     path: Option<String>,
     url_env: Option<String>,
     schema: Option<String>,
+    ca_file: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -619,20 +622,25 @@ fn column_type(name: &str) -> Result<ColumnType, String> {
 fn sink(raw: RawSink) -> Result<SinkConfig, String> {
     let fail = |m: &str| Err(format!("sink {}: {m}", raw.id));
     let kind = match raw.r#type.as_str() {
-        "sqlite" => match (&raw.path, &raw.url_env, &raw.schema) {
-            (Some(path), None, None) => SinkKind::Sqlite { path: path.clone() },
+        "sqlite" => match (&raw.path, &raw.url_env, &raw.schema, &raw.ca_file) {
+            (Some(path), None, None, None) => SinkKind::Sqlite { path: path.clone() },
             _ => return fail("a sqlite sink takes only `path`"),
         },
-        "duckdb" => match (&raw.path, &raw.url_env, &raw.schema) {
-            (Some(path), None, None) => SinkKind::DuckDb { path: path.clone() },
+        "duckdb" => match (&raw.path, &raw.url_env, &raw.schema, &raw.ca_file) {
+            (Some(path), None, None, None) => SinkKind::DuckDb { path: path.clone() },
             _ => return fail("a duckdb sink takes only `path`"),
         },
         "postgres" => match (&raw.path, &raw.url_env) {
             (None, Some(url_env)) => SinkKind::Postgres {
                 url_env: url_env.clone(),
                 schema: raw.schema.clone().unwrap_or_else(|| "public".into()),
+                ca_file: raw.ca_file.clone(),
             },
-            _ => return fail("a postgres sink takes `url_env` and optionally `schema`"),
+            _ => {
+                return fail(
+                    "a postgres sink takes `url_env`, and optionally `schema` and `ca_file`",
+                )
+            }
         },
         other => {
             return fail(&format!(

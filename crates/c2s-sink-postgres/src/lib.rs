@@ -1,16 +1,22 @@
 //! Writes views into Postgres tables.
 //!
 //! Timestamps are `timestamp` (without time zone), matching the contract in
-//! `c2s-core`. The connection is not encrypted yet, so use it on a trusted
-//! network or through a tunnel.
+//! `c2s-core`.
+//!
+//! The connection uses TLS when the server offers it, and then the server's
+//! certificate must be trusted: by the system, or by a file of extra
+//! certificates. `sslmode=disable` in the URL turns TLS off and
+//! `sslmode=require` refuses a server without it. A lost connection is opened
+//! again by the next call.
 
 use std::str::FromStr;
 
 use async_trait::async_trait;
 use c2s_core::{plan, quote_ident, Change, ColumnType, Sink, SinkError, Value, ViewSchema};
 use futures::future::try_join_all;
-use tokio::sync::Mutex;
-use tokio_postgres::{types::ToSql, Client, NoTls};
+use postgres_native_tls::MakeTlsConnector;
+use tokio::sync::{Mutex, MutexGuard};
+use tokio_postgres::{types::ToSql, Client};
 
 const POSITIONS: &str = "_c2s_positions";
 /// Serialises table creation, which Postgres does not make safe to run in parallel.
@@ -19,31 +25,71 @@ const SETUP_LOCK: i64 = 0x6332_7371;
 pub struct PostgresSink {
     client: Mutex<Client>,
     schema: String,
+    config: tokio_postgres::Config,
+    tls: MakeTlsConnector,
 }
 
 fn backend(error: tokio_postgres::Error) -> SinkError {
     // The database's own message, not the generic "db error", is the useful part.
     match error.as_db_error() {
         Some(db) => SinkError::Backend(format!("{}: {}", db.code().code(), db.message())),
-        None => SinkError::Backend(error.to_string()),
+        None => {
+            // The cause, such as an untrusted certificate, is in the sources.
+            let mut message = error.to_string();
+            let mut cause = std::error::Error::source(&error);
+            while let Some(inner) = cause {
+                message = format!("{message}: {inner}");
+                cause = inner.source();
+            }
+            SinkError::Backend(message)
+        }
     }
+}
+
+/// Connects, and keeps the connection going in the background.
+async fn open(
+    config: &tokio_postgres::Config,
+    tls: &MakeTlsConnector,
+) -> Result<Client, SinkError> {
+    let (client, connection) = config.connect(tls.clone()).await.map_err(backend)?;
+    tokio::spawn(async move {
+        if let Err(error) = connection.await {
+            log::error!("postgres connection lost: {error}");
+        }
+    });
+    Ok(client)
+}
+
+fn tls_connector(ca_file: Option<&str>) -> Result<MakeTlsConnector, SinkError> {
+    let fail = |what: &str, e: &dyn std::fmt::Display| SinkError::Backend(format!("{what}: {e}"));
+    let mut builder = native_tls::TlsConnector::builder();
+    if let Some(path) = ca_file {
+        let pem = std::fs::read(path).map_err(|e| fail(&format!("cannot read {path}"), &e))?;
+        let certificate = native_tls::Certificate::from_pem(&pem)
+            .map_err(|e| fail(&format!("{path} is not a PEM certificate"), &e))?;
+        builder.add_root_certificate(certificate);
+    }
+    let connector = builder.build().map_err(|e| fail("cannot set up TLS", &e))?;
+    Ok(MakeTlsConnector::new(connector))
 }
 
 impl PostgresSink {
     /// `url` is a connection string such as `postgres://user:pass@host/db`.
-    /// Tables go in `schema`, which is created if needed.
-    pub async fn connect(url: &str, schema: &str) -> Result<Self, SinkError> {
+    /// Tables go in `schema`, which is created if needed. `ca_file` is a PEM
+    /// file of certificates to trust besides the system's.
+    pub async fn connect(
+        url: &str,
+        schema: &str,
+        ca_file: Option<&str>,
+    ) -> Result<Self, SinkError> {
         let config = tokio_postgres::Config::from_str(url)
             .map_err(|e| SinkError::Backend(format!("bad connection string: {e}")))?;
-        let (client, connection) = config.connect(NoTls).await.map_err(backend)?;
-        tokio::spawn(async move {
-            if let Err(error) = connection.await {
-                log::error!("postgres connection lost: {error}");
-            }
-        });
+        let tls = tls_connector(ca_file)?;
         let sink = Self {
-            client: Mutex::new(client),
+            client: Mutex::new(open(&config, &tls).await?),
             schema: schema.to_string(),
+            config,
+            tls,
         };
         let setup = format!(
             "BEGIN; SELECT pg_advisory_xact_lock({SETUP_LOCK});
@@ -53,13 +99,22 @@ impl PostgresSink {
             schema = quote_ident(schema),
             positions = sink.positions(),
         );
-        sink.client
-            .lock()
-            .await
+        sink.client()
+            .await?
             .batch_execute(&setup)
             .await
             .map_err(backend)?;
         Ok(sink)
+    }
+
+    /// The connection, opened again first if it was lost.
+    async fn client(&self) -> Result<MutexGuard<'_, Client>, SinkError> {
+        let mut client = self.client.lock().await;
+        if client.is_closed() {
+            *client = open(&self.config, &self.tls).await?;
+            log::info!("postgres connection opened again");
+        }
+        Ok(client)
     }
 
     fn positions(&self) -> String {
@@ -156,7 +211,7 @@ impl Sink for PostgresSink {
             quote_ident(&format!("{}__key", schema.name)),
             keys.join(", "),
         );
-        let client = self.client.lock().await;
+        let client = self.client().await?;
         client.batch_execute(&create).await.map_err(backend)?;
 
         let rows = client
@@ -193,7 +248,7 @@ impl Sink for PostgresSink {
     }
 
     async fn position(&self, view: &str) -> Result<u64, SinkError> {
-        let client = self.client.lock().await;
+        let client = self.client().await?;
         let row = client
             .query_opt(
                 &format!("SELECT batch FROM {} WHERE view = $1", self.positions()),
@@ -212,7 +267,7 @@ impl Sink for PostgresSink {
     ) -> Result<(), SinkError> {
         schema.validate()?;
         let plan = plan(schema, changes)?;
-        let mut client = self.client.lock().await;
+        let mut client = self.client().await?;
         // Dropping the transaction on any error below rolls everything back.
         let tx = client.transaction().await.map_err(backend)?;
 
@@ -342,7 +397,7 @@ mod tests {
     /// to run these. They are skipped without it.
     async fn sink() -> Option<PostgresSink> {
         let url = std::env::var("PG_TEST_URL").ok()?;
-        Some(PostgresSink::connect(&url, "c2s_test").await.unwrap())
+        Some(PostgresSink::connect(&url, "c2s_test", None).await.unwrap())
     }
 
     #[async_trait]
@@ -395,6 +450,47 @@ mod tests {
     }
 
     c2s_core::sink_contract_tests!(sink);
+
+    /// A connection that the server closed is opened again by the next call.
+    #[tokio::test]
+    async fn a_lost_connection_is_opened_again() {
+        let (Some(sink), Some(other)) = (sink().await, sink().await) else {
+            return;
+        };
+        let view = format!("lost_{}", std::process::id());
+        let schema = ViewSchema {
+            name: view.clone(),
+            columns: vec![c2s_core::Column {
+                name: "id".into(),
+                ty: ColumnType::Text,
+            }],
+            key: vec!["id".into()],
+        };
+        sink.prepare(&schema).await.unwrap();
+        let pid: i32 = sink
+            .client
+            .lock()
+            .await
+            .query_one("SELECT pg_backend_pid()", &[])
+            .await
+            .unwrap()
+            .get(0);
+        other
+            .client
+            .lock()
+            .await
+            .execute("SELECT pg_terminate_backend($1)", &[&pid])
+            .await
+            .unwrap();
+        while !sink.client.lock().await.is_closed() {
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+
+        let batch = sink.position(&view).await.unwrap() + 1;
+        let row = [Change::Insert(vec![Value::Text("a".into())])];
+        sink.apply(&schema, batch, &row).await.unwrap();
+        assert_eq!(sink.position(&view).await.unwrap(), batch);
+    }
 
     /// A restarted process finds the position Postgres kept.
     #[tokio::test]

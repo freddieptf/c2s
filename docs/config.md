@@ -20,6 +20,9 @@ The examples are in [`examples/`](../examples). Copy one to `stream.yml` (ignore
 | `path` | `sqlite` and `duckdb` only. File to write. Two `duckdb` sinks cannot share one. |
 | `url_env` | `postgres` only. Name of the environment variable holding the connection URL. |
 | `schema` | `postgres` only. Default `public`. |
+| `ca_file` | `postgres` only. PEM file of certificates to trust besides the system's, for a server with a private certificate authority. |
+
+A Postgres sink uses TLS when the server offers it, and then its certificate has to be trusted, by the system or by `ca_file`. Put `sslmode=disable` in the URL to switch TLS off, or `sslmode=require` to refuse a server that has none. A lost connection is opened again by the next delivery.
 
 **`feeds[]`** — one stream of changes from one CouchDB database
 

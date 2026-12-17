@@ -13,6 +13,7 @@ sinks:
     type: postgres
     url_env: PG_URL # the connection string is read from this variable
     schema: c2s # default: public
+    # ca_file: ca.pem # extra certificates to trust, for a private authority
 
 # A feed is one stream of changes from one CouchDB database. It can carry
 # several types of documents; each type is a source with its own fields.

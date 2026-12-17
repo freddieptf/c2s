@@ -1095,11 +1095,23 @@ fn config_rejects_mistakes() {
         "type: postgres, url_env: PG_URL, schema: c2s",
     );
     match &Config::parse(&postgres).unwrap().sinks[0].kind {
-        SinkKind::Postgres { url_env, schema } => {
-            assert_eq!((url_env.as_str(), schema.as_str()), ("PG_URL", "c2s"))
+        SinkKind::Postgres {
+            url_env,
+            schema,
+            ca_file,
+        } => {
+            assert_eq!((url_env.as_str(), schema.as_str()), ("PG_URL", "c2s"));
+            assert_eq!(ca_file, &None);
         }
         other => panic!("{other:?}"),
     }
+    let with_ca = postgres.replace("schema: c2s", "ca_file: ca.pem");
+    match &Config::parse(&with_ca).unwrap().sinks[0].kind {
+        SinkKind::Postgres { ca_file, .. } => assert_eq!(ca_file.as_deref(), Some("ca.pem")),
+        other => panic!("{other:?}"),
+    }
+    let on_sqlite = yaml(":memory:", &[]).replace("path: a.db", "path: a.db, ca_file: ca.pem");
+    assert!(Config::parse(&on_sqlite).is_err());
 }
 
 #[test]
