@@ -1,0 +1,20 @@
+# Writing to MySQL or MariaDB. The address names the database, which has to exist.
+# Run: CONN_STR=<couchdb url> MYSQL_URL='mysql://user:pass@localhost/reports?require_ssl=true' c2s mysql.yml
+state: c2s-state.sqlite
+
+sinks:
+  - {id: warehouse, type: mysql, url_env: MYSQL_URL}
+
+feeds:
+  - id: main
+    selector: '{ "selector": { "_id": { "$gt": null } } }'
+    sources:
+      - id: order
+        where: doc->>'type' = 'order'
+        fields:
+          - {name: id, expr: "doc->>'_id'", type: text}
+          - {name: status, expr: "doc->>'status'", type: text}
+          - {name: total, expr: "doc->>'total'", type: real}
+
+views:
+  - {name: orders, from: order, key: [id]}

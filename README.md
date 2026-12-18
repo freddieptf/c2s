@@ -22,6 +22,7 @@ changes ─▶ source ─▶ engine ─▶ outbox ─▶ sinks
 | SQLite | `sqlite` | A file | Can be read while c2s runs. |
 | DuckDB | `duckdb` | A file (needs `--features duckdb` when building) | Can be queried between batches. While another process holds the file open, c2s cannot write it and retries. The file has to be free when c2s starts. |
 | Postgres | `postgres` | A schema in a database | Uses TLS when the server offers it, and opens the connection again if it is lost. |
+| MySQL, MariaDB | `mysql` | The database the address names | MySQL 8 or later, or MariaDB 10.5 or later. Text compares exactly. Key columns of text are `VARCHAR(255)` at most, and other text is `LONGTEXT`. TLS is asked for in the address, as `?require_ssl=true`. |
 
 Each view becomes a table with the view's name. A sink keeps its own position, so sinks can be mixed, and one that is down catches up later without holding up the others. Their keys are listed in [`docs/config.md`](docs/config.md).
 
@@ -45,11 +46,11 @@ The address of a server, and the credentials for it, are never written in the co
 
 | Key | Meaning |
 |---|---|
-| `url_env`, `url_file` | The address, such as `https://couch.example/db`, `mongodb://host/?replicaSet=rs0` or `postgres://host/db`. It may include the user and password, as `https://user:pass@couch.example/db`. Required for a Postgres sink. For a feed the default is `url_env: CONN_STR`. |
+| `url_env`, `url_file` | The address, such as `https://couch.example/db`, `mongodb://host/?replicaSet=rs0`, `postgres://host/db` or `mysql://host/db`. It may include the user and password, as `https://user:pass@couch.example/db`. Required for a Postgres or MySQL sink. For a feed the default is `url_env: CONN_STR`. |
 | `user_env`, `user_file` | The user, when it is not in the address. |
 | `password_env`, `password_file` | The password, when it is not in the address. |
 | `ca_file` | A PEM file of certificates to trust besides the system's, for a server with a private certificate authority. |
-| `client_cert_file`, `client_key_file` | A PEM certificate and its private key, for a server that asks the client for one. Give both. Not for MongoDB: put `tlsCertificateKeyFile` in the address. |
+| `client_cert_file`, `client_key_file` | A PEM certificate and its private key, for a server that asks the client for one. Give both. Not for MongoDB, where `tlsCertificateKeyFile` goes in the address, and not for MySQL. |
 
 - **Rotation.** The address, credentials and certificates are read again each time a connection is opened, which for CouchDB is after every failed request and for Postgres is when the connection is lost. Change the file, and the next retry uses it. An environment variable cannot change while the process runs, so use files if you need this.
 - A `like` feed takes its own connection keys.
@@ -85,7 +86,7 @@ The pages carry counts and times, never addresses, passwords or documents. They 
 
 ## Config
 
-Copy an example from [`examples/`](examples) to `stream.yml` (ignored by git) and edit it. [`full.yml`](examples/full.yml) shows every kind of key. The others are short and each shows one thing: [`minimal.yml`](examples/minimal.yml), [`aggregates.yml`](examples/aggregates.yml), [`join.yml`](examples/join.yml), [`two-databases.yml`](examples/two-databases.yml), [`postgres-and-duckdb.yml`](examples/postgres-and-duckdb.yml), [`secure-connections.yml`](examples/secure-connections.yml), [`monitoring.yml`](examples/monitoring.yml), [`mongodb.yml`](examples/mongodb.yml) and [`postgres-source.yml`](examples/postgres-source.yml). [`docs/config.md`](docs/config.md) describes every key, joins and aggregates, and which changes can be made once state exists.
+Copy an example from [`examples/`](examples) to `stream.yml` (ignored by git) and edit it. [`full.yml`](examples/full.yml) shows every kind of key. The others are short and each shows one thing: [`minimal.yml`](examples/minimal.yml), [`aggregates.yml`](examples/aggregates.yml), [`join.yml`](examples/join.yml), [`two-databases.yml`](examples/two-databases.yml), [`postgres-and-duckdb.yml`](examples/postgres-and-duckdb.yml), [`secure-connections.yml`](examples/secure-connections.yml), [`monitoring.yml`](examples/monitoring.yml), [`mongodb.yml`](examples/mongodb.yml), [`postgres-source.yml`](examples/postgres-source.yml) and [`mysql.yml`](examples/mysql.yml). [`docs/config.md`](docs/config.md) describes every key, joins and aggregates, and which changes can be made once state exists.
 
 ## Limits
 

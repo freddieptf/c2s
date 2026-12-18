@@ -98,6 +98,10 @@ pub enum SinkKind {
         connection: Connection,
         schema: String,
     },
+    /// MySQL or MariaDB. The address names the database.
+    MySql {
+        connection: Connection,
+    },
 }
 
 #[derive(Clone, Debug)]
@@ -912,9 +916,24 @@ fn sink(raw: RawSink) -> Result<SinkConfig, String> {
                 schema: schema.unwrap_or_else(|| "public".into()),
             }
         }
+        "mysql" => {
+            if raw.path.is_some() || schema.is_some() {
+                return fail(
+                    "a mysql sink takes no `path` or `schema`, its address names the database",
+                );
+            }
+            if connection.client_cert_file.is_some() || connection.client_key_file.is_some() {
+                return fail("a mysql sink cannot use `client_cert_file` and `client_key_file`");
+            }
+            SinkKind::MySql {
+                connection: connection
+                    .read(None)
+                    .map_err(|e| format!("sink {id}: {e}"))?,
+            }
+        }
         other => {
             return fail(&format!(
-                "unknown type {other:?}, expected sqlite, duckdb or postgres"
+                "unknown type {other:?}, expected sqlite, duckdb, postgres or mysql"
             ))
         }
     };

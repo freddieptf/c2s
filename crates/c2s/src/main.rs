@@ -5,6 +5,7 @@ use c2s_engine::config::{Config, Feed, SinkKind};
 use c2s_engine::Engine;
 #[cfg(feature = "duckdb")]
 use c2s_sink_duckdb::DuckDbSink;
+use c2s_sink_mysql::MySqlSink;
 use c2s_sink_postgres::PostgresSink;
 use c2s_sink_sqlite::SqliteSink;
 use cli::Command;
@@ -31,6 +32,11 @@ async fn open_sink(kind: &SinkKind) -> Result<Arc<dyn Sink>, String> {
         SinkKind::DuckDb { .. } => {
             Err("this build has no DuckDB support, build it with the `duckdb` feature".into())
         }
+        SinkKind::MySql { connection } => Ok(Arc::new(
+            MySqlSink::connect(connection.clone())
+                .await
+                .map_err(|e| e.to_string())?,
+        )),
         SinkKind::Postgres { connection, schema } => Ok(Arc::new(
             PostgresSink::connect(connection.clone(), schema)
                 .await

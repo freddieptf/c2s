@@ -1108,6 +1108,28 @@ fn config_rejects_mistakes() {
     assert!(Config::parse(&on_sqlite).is_err());
 }
 
+#[test]
+fn a_mysql_sink_takes_an_address_and_not_a_schema() {
+    let mysql = |keys: &str| {
+        Config::parse(
+            &yaml(":memory:", &[])
+                .replace("type: sqlite, path: a.db", &format!("type: mysql, {keys}")),
+        )
+    };
+    match &mysql("url_env: MY_URL, ca_file: ca.pem").unwrap().sinks[0].kind {
+        SinkKind::MySql { connection } => {
+            assert_eq!(connection.endpoint.url, SecretRef::Env("MY_URL".into()));
+            assert_eq!(connection.tls.ca_file.as_deref(), Some("ca.pem"));
+        }
+        other => panic!("{other:?}"),
+    }
+    assert!(mysql("path: x.db, url_env: MY_URL").is_err());
+    assert!(mysql("schema: s, url_env: MY_URL").is_err());
+    assert!(mysql("").is_err(), "an address is needed");
+    // The driver reads certificates and keys as PKCS#12, which the config cannot name.
+    assert!(mysql("url_env: MY_URL, client_cert_file: c.pem, client_key_file: k.pem").is_err());
+}
+
 /// Every example in `examples/` is a config that is accepted.
 #[tokio::test]
 async fn every_example_config_is_valid() {

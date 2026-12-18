@@ -17,6 +17,7 @@ c2s-source-postgres = { path = "../c2s-source-postgres" }
 c2s-sink-sqlite = { path = "../c2s-sink-sqlite" }
 c2s-sink-duckdb = { path = "../c2s-sink-duckdb", optional = true }
 c2s-sink-postgres = { path = "../c2s-sink-postgres" }
+c2s-sink-mysql = { path = "../c2s-sink-mysql" }
 
 env_logger = { workspace = true }
 log = { workspace = true }

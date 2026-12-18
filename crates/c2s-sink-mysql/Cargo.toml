@@ -1,0 +1,11 @@
+[package]
+name = "c2s-sink-mysql"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+tokio = { workspace = true }
+c2s-core = { path = "../c2s-core" }
+async-trait = { workspace = true }
+log = { workspace = true }
+mysql_async = { version = "0.37", default-features = false, features = ["minimal", "native-tls-tls"] }

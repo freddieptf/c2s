@@ -33,7 +33,7 @@ jobs:
   test:
     name: Tests
     runs-on: ubuntu-latest
-    # The Postgres sink and the MongoDB and Postgres sources are tested against real servers.
+    # The Postgres and MySQL sinks and the MongoDB and Postgres sources are tested against real servers.
     services:
       postgres:
         image: postgres:17
@@ -46,7 +46,20 @@ jobs:
           --health-interval 5s
           --health-timeout 5s
           --health-retries 10
+      mysql:
+        image: mysql:8.4
+        env:
+          MYSQL_ROOT_PASSWORD: test
+          MYSQL_DATABASE: c2s_test
+        ports:
+          - 3306:3306
+        options: >-
+          --health-cmd "mysqladmin ping -h 127.0.0.1 -uroot -ptest"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 20
     env:
+      MYSQL_TEST_URL: mysql://root:test@127.0.0.1:3306/c2s_test
       PG_TEST_URL: postgres://postgres:test@127.0.0.1:5432/postgres
       MONGO_TEST_URL: mongodb://127.0.0.1:27017/?directConnection=true
       PG_SOURCE_TEST_URL: postgres://postgres:test@127.0.0.1:5433/postgres
