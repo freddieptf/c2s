@@ -7,8 +7,8 @@
 //! keys of many columns, since an index has a size limit; other text is
 //! `LONGTEXT`. Timestamps are `DATETIME(6)`.
 //!
-//! TLS is asked for in the address, as `?require_ssl=true`, and `ca_file`
-//! adds certificates to trust. A lost connection is opened again by the next
+//! TLS is asked for in the address, as `?require_ssl=true`. Giving `ca_file`
+//! asks for it too, and adds certificates to trust. A lost connection is opened again by the next
 //! call, reading the address and credentials again, so a rotated password is
 //! picked up.
 
@@ -76,7 +76,13 @@ fn open(connection: &Connection) -> Result<Pool, SinkError> {
             "the address names no database, as in mysql://user@host/database",
         ));
     }
-    let mut builder = OptsBuilder::from_opts(opts.clone());
+    // Whatever mode the server starts connections in, a value that does not
+    // fit fails the batch. Otherwise MySQL cuts text short, and two keys that
+    // differ only after the cut become one row. It is a setup command, which
+    // is run again each time the pool resets a connection that comes back to it.
+    let strict =
+        "SET SESSION sql_mode = CONCAT_WS(',', NULLIF(@@sql_mode, ''), 'STRICT_ALL_TABLES')";
+    let mut builder = OptsBuilder::from_opts(opts.clone()).setup(vec![strict]);
     if let Some(user) = &resolved.user {
         builder = builder.user(Some(user.expose()));
     }
@@ -140,7 +146,11 @@ impl MySqlSink {
         };
         log::warn!("mysql connection failed, reading the address again: {error}");
         let fresh = open(&self.connection)?;
-        *self.pool.lock().unwrap() = fresh.clone();
+        let old = std::mem::replace(&mut *self.pool.lock().unwrap(), fresh.clone());
+        // Let go of what the old pool holds, which may still have its old credentials.
+        tokio::spawn(async move {
+            let _ = old.disconnect().await;
+        });
         fresh.get_conn().await.map_err(backend)
     }
 }

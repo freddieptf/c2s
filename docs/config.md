@@ -28,7 +28,7 @@ The examples are in [`examples/`](../examples). Copy one to `stream.yml` (ignore
 | `type` | `sqlite`, `duckdb`, `postgres` or `mysql`. |
 | `path` | `sqlite` and `duckdb` only. File to write. Two `duckdb` sinks cannot share one. |
 | `schema` | `postgres` only. Default `public`. |
-| connection keys | `postgres` and `mysql` only, and required there. See [Connections](../README.md#connections). A `mysql` address names its database, as `mysql://user@host/database`, and the sink takes no `schema`. |
+| connection keys | `postgres` and `mysql` only, and required there. See [Connections](../README.md#connections). A `mysql` address names its database, as `mysql://user@host/database`, and the sink takes no `schema`. Giving `ca_file` to a `mysql` sink turns TLS on, as `require_ssl=true` does. |
 
 **`feeds[]`** — one stream of changes from one CouchDB database, MongoDB collection or Postgres table
 

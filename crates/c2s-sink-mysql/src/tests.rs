@@ -289,3 +289,36 @@ async fn a_lost_connection_is_opened_again() {
     assert!(!sink.rows(&schema).await.is_empty());
     assert_eq!(sink.position(&schema.name).await.unwrap(), 2);
 }
+
+/// Whatever mode the server is in, a key that does not fit fails the batch.
+/// In a mode that is not strict, MySQL would cut it short, and two keys
+/// that differ only after the cut would become one row.
+#[tokio::test]
+async fn a_long_key_fails_even_when_the_server_is_not_strict() {
+    let Some(admin) = sink().await else {
+        return;
+    };
+    let mut conn = admin.conn().await.unwrap();
+    let before: String = conn
+        .query_first("SELECT @@GLOBAL.sql_mode")
+        .await
+        .unwrap()
+        .unwrap();
+    if conn.query_drop("SET GLOBAL sql_mode = ''").await.is_err() {
+        return; // not allowed to change it here
+    }
+    // A new connection takes the server's mode as its start.
+    let sink = MySqlSink::connect(from_env()).await.unwrap();
+    let schema = text_view("lax");
+    let made = sink.prepare(&schema).await;
+    // Cut to 255 characters it would be stored, and be the key of another row.
+    let long = format!("{}A", "x".repeat(255));
+    let applied = sink.apply(&schema, 1, &[insert(&long, 1)]).await;
+    let rows = sink.rows(&schema).await.len();
+    conn.query_drop(format!("SET GLOBAL sql_mode = '{before}'"))
+        .await
+        .unwrap();
+    made.unwrap();
+    assert!(applied.is_err(), "the keys were cut short and accepted");
+    assert_eq!(rows, 0);
+}

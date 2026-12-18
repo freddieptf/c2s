@@ -22,7 +22,7 @@ changes ─▶ source ─▶ engine ─▶ outbox ─▶ sinks
 | SQLite | `sqlite` | A file | Can be read while c2s runs. |
 | DuckDB | `duckdb` | A file (needs `--features duckdb` when building) | Can be queried between batches. While another process holds the file open, c2s cannot write it and retries. The file has to be free when c2s starts. |
 | Postgres | `postgres` | A schema in a database | Uses TLS when the server offers it, and opens the connection again if it is lost. |
-| MySQL, MariaDB | `mysql` | The database the address names | MySQL 8 or later, or MariaDB 10.5 or later. Text compares exactly. Key columns of text are `VARCHAR(255)` at most, and other text is `LONGTEXT`. TLS is asked for in the address, as `?require_ssl=true`. |
+| MySQL, MariaDB | `mysql` | The database the address names | MySQL 8 or later, or MariaDB 10.5 or later. Text compares exactly. Key columns of text are `VARCHAR(255)` at most, and other text is `LONGTEXT`. TLS is asked for in the address, as `?require_ssl=true`, or by giving `ca_file`. |
 
 Each view becomes a table with the view's name. A sink keeps its own position, so sinks can be mixed, and one that is down catches up later without holding up the others. Their keys are listed in [`docs/config.md`](docs/config.md).
 
