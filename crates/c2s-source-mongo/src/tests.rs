@@ -43,7 +43,7 @@ fn secrets_are_taken_out_of_messages() {
 #[test]
 fn a_document_read_is_a_change_with_its_id_as_text() {
     let id = mongodb::bson::oid::ObjectId::parse_str("507f1f77bcf86cd799439011").unwrap();
-    let got = read(doc! { "_id": id, "n": 1 }).unwrap();
+    let got = read(doc! { "_id": id, "n": 1 }, &convert::IdKinds::default()).unwrap();
     assert_eq!(got.id, "507f1f77bcf86cd799439011");
     assert_eq!(
         got.doc,

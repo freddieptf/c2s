@@ -39,12 +39,51 @@ pub fn object(doc: &Document) -> Map<String, Value> {
 }
 
 /// The id a document is kept under: the text itself for a string, the hex
-/// for an object id, and extended JSON for anything else.
+/// for an object id, and extended JSON for anything else. A double with no
+/// fraction reads as the integer, since MongoDB counts 7 and 7.0 as one id.
 pub fn id_text(id: &Bson) -> String {
-    match json(id) {
-        Value::String(s) => s,
-        Value::Number(n) => n.to_string(),
+    match (id, json(id)) {
+        (Bson::Double(d), _) if d.fract() == 0.0 && d.abs() < 9_007_199_254_740_992.0 => {
+            format!("{}", *d as i64)
+        }
+        (_, Value::String(s)) => s,
+        (_, Value::Number(n)) => n.to_string(),
         _ => id.clone().into_canonical_extjson().to_string(),
+    }
+}
+
+/// What kind of id this is, for telling ids that would read alike apart.
+fn id_kind(id: &Bson) -> &'static str {
+    match id {
+        Bson::String(_) => "string",
+        Bson::ObjectId(_) => "object id",
+        Bson::Int32(_) | Bson::Int64(_) | Bson::Double(_) => "number",
+        _ => "other",
+    }
+}
+
+/// Remembers the kind of the first id seen. Ids are kept as text, so the
+/// string "7" and the number 7, or an object id and a string of its hex,
+/// would be one document. A collection that mixes them is refused.
+#[derive(Default)]
+pub struct IdKinds(std::sync::Mutex<Option<&'static str>>);
+
+impl IdKinds {
+    pub fn check(&self, id: &Bson) -> Result<(), String> {
+        let kind = id_kind(id);
+        let mut first = self.0.lock().unwrap();
+        match *first {
+            None => *first = Some(kind),
+            Some(seen) if seen != kind => {
+                return Err(format!(
+                    "the collection has ids of more than one kind ({seen} and {kind}), \
+                     which would be read as the same document. Only a collection whose \
+                     ids are all of one kind can be followed"
+                ))
+            }
+            Some(_) => {}
+        }
+        Ok(())
     }
 }
 
@@ -81,6 +120,27 @@ mod tests {
         assert_eq!(id_text(&Bson::ObjectId(id)), "507f1f77bcf86cd799439011");
         assert_eq!(id_text(&Bson::String("a-1".into())), "a-1");
         assert_eq!(id_text(&Bson::Int32(7)), "7");
+        assert_eq!(id_text(&Bson::Int64(7)), "7");
+        assert_eq!(id_text(&Bson::Double(7.0)), "7");
+        assert_eq!(id_text(&Bson::Double(7.5)), "7.5");
+    }
+
+    #[test]
+    fn ids_of_two_kinds_are_refused() {
+        let kinds = IdKinds::default();
+        assert!(kinds.check(&Bson::Int32(7)).is_ok());
+        assert!(kinds.check(&Bson::Int64(8)).is_ok());
+        assert!(kinds.check(&Bson::Double(9.0)).is_ok());
+        let error = kinds.check(&Bson::String("7".into())).unwrap_err();
+        assert!(error.contains("number and string"), "{error}");
+        let kinds = IdKinds::default();
+        let oid = ObjectId::parse_str("507f1f77bcf86cd799439011").unwrap();
+        assert!(kinds.check(&Bson::ObjectId(oid)).is_ok());
+        assert!(kinds.check(&Bson::String(oid.to_hex())).is_err());
+    }
+
+    #[test]
+    fn other_ids_are_extended_json() {
         assert_eq!(
             id_text(&Bson::Document(doc! {"k": 1})),
             r#"{"k":{"$numberInt":"1"}}"#

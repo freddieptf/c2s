@@ -293,3 +293,21 @@ async fn an_idle_poll_waits_for_the_long_poll_time() {
     );
     f.done().await;
 }
+
+/// The string "7" and the number 7 would be one document, so a collection that
+/// has both is refused, in the read and in the stream.
+#[tokio::test]
+async fn ids_of_two_kinds_in_one_collection_are_refused() {
+    let Some(f) = Fixture::new("{}", 100).await else {
+        return;
+    };
+    let start = f.source.first_position().await.unwrap();
+    f.docs.insert_one(doc! { "_id": 7_i32 }).await.unwrap();
+    let batch = f.source.changes(&start).await.unwrap();
+    assert_eq!(batch.changes.len(), 1);
+    assert_eq!(batch.changes[0].id, "7");
+    f.docs.insert_one(doc! { "_id": "7" }).await.unwrap();
+    let error = f.source.changes(&batch.seq).await.unwrap_err();
+    assert!(error.to_string().contains("more than one kind"), "{error}");
+    f.done().await;
+}

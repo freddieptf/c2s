@@ -108,6 +108,7 @@ pub struct MongoSource {
     stage: Document,
     limit: u32,
     timing: Timing,
+    ids: convert::IdKinds,
     /// Where to tell how the feed is doing, and under what name.
     report: Option<(Arc<Status>, String)>,
 }
@@ -192,6 +193,7 @@ impl MongoSource {
             stage: doc! { "$match": document(stage)? },
             limit: 256,
             timing: Timing::default(),
+            ids: convert::IdKinds::default(),
             report: None,
         })
     }
@@ -295,7 +297,7 @@ impl MongoSource {
         // leaves the stream unusable, which is why the position is the one
         // the last change carries.
         let mut last = first.id.clone();
-        changes.extend(change(first)?);
+        changes.extend(change(first, &self.ids)?);
         let mut seen = 1;
         while seen < self.limit {
             let more = tokio::time::timeout(DRAIN, stream.next_if_any()).await;
@@ -303,7 +305,7 @@ impl MongoSource {
                 break;
             };
             last = next.id.clone();
-            changes.extend(change(next)?);
+            changes.extend(change(next, &self.ids)?);
             seen += 1;
         }
         self.answered();
@@ -339,7 +341,10 @@ impl MongoSource {
             || after.to_string(),
             |id| id.clone().into_canonical_extjson().to_string(),
         );
-        let changes = found.into_iter().map(read).collect::<Result<_, _>>()?;
+        let changes = found
+            .into_iter()
+            .map(|doc| read(doc, &self.ids))
+            .collect::<Result<_, _>>()?;
         self.answered();
         Ok(Batch { seq, changes })
     }
@@ -418,10 +423,11 @@ impl MongoSource {
 }
 
 /// A document that was read from the collection.
-fn read(doc: Document) -> Result<DocChange, Error> {
+fn read(doc: Document, kinds: &convert::IdKinds) -> Result<DocChange, Error> {
     let id = doc
         .get("_id")
         .ok_or_else(|| Error::Data("a document has no _id".into()))?;
+    kinds.check(id).map_err(Error::Data)?;
     Ok(DocChange {
         id: convert::id_text(id),
         rev: "0-read".into(),
@@ -431,7 +437,10 @@ fn read(doc: Document) -> Result<DocChange, Error> {
 }
 
 /// A change from the stream. A change with nothing to keep gives `None`.
-fn change(event: ChangeStreamEvent<Document>) -> Result<Option<DocChange>, Error> {
+fn change(
+    event: ChangeStreamEvent<Document>,
+    kinds: &convert::IdKinds,
+) -> Result<Option<DocChange>, Error> {
     let at = event.cluster_time.map_or(0, stamp);
     let rev = format!("{at}-m");
     match event.operation_type {
@@ -441,7 +450,7 @@ fn change(event: ChangeStreamEvent<Document>) -> Result<Option<DocChange>, Error
             let Some(doc) = event.full_document else {
                 return Ok(None);
             };
-            let mut change = read(doc)?;
+            let mut change = read(doc, kinds)?;
             change.rev = rev;
             Ok(Some(change))
         }
@@ -451,6 +460,7 @@ fn change(event: ChangeStreamEvent<Document>) -> Result<Option<DocChange>, Error
                 .as_ref()
                 .and_then(|key| key.get("_id"))
                 .ok_or_else(|| Error::Data("a deletion has no document key".into()))?;
+            kinds.check(id).map_err(Error::Data)?;
             let id = convert::id_text(id);
             Ok(Some(DocChange {
                 doc: serde_json::json!({ "_id": id, "_deleted": true }),
