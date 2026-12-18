@@ -205,32 +205,23 @@ impl MongoSource {
     /// different documents, and a restart forgets. So every reader starts out
     /// knowing the kind of what is stored, and a collection that already mixes
     /// kinds is refused before anything is read.
+    ///
+    /// The ids of one kind sort together, so if the lowest and the highest
+    /// wanted id are of one kind, all of them are. Each of the two is a walk
+    /// of the `_id` index that stops at the first wanted document. A query
+    /// for ids that are not of a kind has to look at every document.
     async fn learn_id_kind(&self) -> Result<(), Error> {
-        let mongo = |e: mongodb::error::Error| Error::Mongo(e.to_string());
-        let first = self
-            .collection()
-            .find_one(self.filter.clone())
-            .sort(doc! { "_id": 1 })
-            .projection(doc! { "_id": 1 })
-            .await
-            .map_err(mongo)?;
-        let Some(id) = first.as_ref().and_then(|d| d.get("_id")) else {
-            return Ok(());
-        };
-        self.ids.check(id).map_err(Error::Data)?;
-        let Some(types) = convert::id_types(id) else {
-            return Ok(());
-        };
-        let other =
-            doc! { "$and": [self.filter.clone(), { "_id": { "$not": { "$type": types } } }] };
-        let found = self
-            .collection()
-            .find_one(other)
-            .projection(doc! { "_id": 1 })
-            .await
-            .map_err(mongo)?;
-        if let Some(id) = found.as_ref().and_then(|d| d.get("_id")) {
-            self.ids.check(id).map_err(Error::Data)?;
+        for order in [1, -1] {
+            let found = self
+                .collection()
+                .find_one(self.filter.clone())
+                .sort(doc! { "_id": order })
+                .projection(doc! { "_id": 1 })
+                .await
+                .map_err(|e| Error::Mongo(e.to_string()))?;
+            if let Some(id) = found.as_ref().and_then(|d| d.get("_id")) {
+                self.ids.check(id).map_err(Error::Data)?;
+            }
         }
         Ok(())
     }

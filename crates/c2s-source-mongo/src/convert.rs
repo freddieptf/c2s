@@ -62,16 +62,6 @@ fn id_kind(id: &Bson) -> &'static str {
     }
 }
 
-/// The BSON types that ids of the same kind as `id` can have, for a query.
-pub fn id_types(id: &Bson) -> Option<Vec<&'static str>> {
-    match id {
-        Bson::String(_) => Some(vec!["string"]),
-        Bson::ObjectId(_) => Some(vec!["objectId"]),
-        Bson::Int32(_) | Bson::Int64(_) | Bson::Double(_) => Some(vec!["int", "long", "double"]),
-        _ => None,
-    }
-}
-
 /// Remembers the kind of the first id seen. Ids are kept as text, so the
 /// string "7" and the number 7, or an object id and a string of its hex,
 /// would be one document. A collection that mixes them is refused.
