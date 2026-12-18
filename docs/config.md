@@ -102,7 +102,7 @@ feeds:
       - {name: id, expr: "doc->>'_id'", type: text}
 ```
 
-- **How it follows.** Through logical decoding. c2s makes a publication and a replication slot of its own, named `c2s_<feed id>` in lower case, and reads them with the slot's SQL functions over an ordinary connection. Changes arrive a whole transaction at a time, in order, and without polling the table. With nothing new it asks again every second.
+- **How it follows.** Through logical decoding. c2s makes a publication and a replication slot of its own, named `c2s_<feed id>` in lower case (so a Postgres feed's id has 59 characters at most), and reads them with the slot's SQL functions over an ordinary connection. Changes arrive a whole transaction at a time, in order, and without polling the table. With nothing new it asks again every second.
 - **What the server needs.** `wal_level = logical` (a restart if it is not), a free replication slot (`max_replication_slots`), and a role that has `REPLICATION` or is a superuser and that can `SELECT` the table. The role also needs to own the table to create the publication, or the publication can be made beforehand with `CREATE PUBLICATION c2s_<feed id> FOR TABLE ...`.
 - **A publication that is already there** is used if it has this table and no other, and is replaced if it has another, as when `table:` was changed for a feed. The role needs the right to do that.
 - **The slot holds the server's log.** The log is kept from the last position c2s confirmed. Stopping c2s for a while is safe, and the log is released as it catches up. A c2s that never comes back has to have its slot dropped with `SELECT pg_drop_replication_slot('c2s_<feed id>')`, or the disk fills.

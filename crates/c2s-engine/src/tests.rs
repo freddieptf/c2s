@@ -1992,6 +1992,27 @@ fn a_feed_can_read_from_a_postgres_table() {
 }
 
 #[test]
+fn postgres_feed_ids_make_slot_names_that_fit() {
+    let feed = |id: &str| {
+        format!("  - {{id: {id}, type: postgres, table: docs, selector: '{{}}', fields: [{{name: id, expr: \"doc->>'_id'\", type: text}}]}}")
+    };
+    let parse = |feeds: &[String]| {
+        Config::parse(&format!(
+            "feeds:\n{}\nsinks:\n  - {{id: a, type: sqlite, path: a.db}}\nviews: []\n",
+            feeds.join("\n")
+        ))
+    };
+    assert!(parse(&[feed("orders")]).is_ok());
+    // Slot names are lower case, so ids that differ only in case would share
+    // one. Feed ids are unique without regard to case already.
+    assert!(parse(&[feed("Orders"), feed("orders")]).is_err());
+    // `c2s_` and the id have to fit in 63 characters.
+    assert!(parse(&[feed(&"a".repeat(59))]).is_ok());
+    let error = parse(&[feed(&"a".repeat(60))]).expect_err("refused");
+    assert!(error.contains("63"), "{error}");
+}
+
+#[test]
 fn couchdb_feeds_take_no_database_and_types_are_checked() {
     let text = yaml(":memory:", &[ITEMS]);
     let plain = Config::parse(&text).unwrap();

@@ -54,7 +54,8 @@ pub struct Feed {
     pub connection: Connection,
     /// How many changes to ask for at a time. Default 1000.
     pub batch_size: u32,
-    /// For CouchDB, the body of a `_selector` filter. For MongoDB, a query filter.
+    /// For CouchDB, the body of a `_selector` filter. For MongoDB, a query
+    /// filter. For Postgres, a JSON object that wanted documents contain.
     pub selector: String,
     /// The ids of its sources.
     pub sources: Vec<String>,
@@ -403,7 +404,7 @@ fn default_state() -> String {
 #[serde(deny_unknown_fields)]
 struct RawFeed {
     id: String,
-    /// `couchdb` (the default) or `mongodb`.
+    /// `couchdb` (the default), `mongodb` or `postgres`.
     r#type: Option<String>,
     database: Option<String>,
     collection: Option<String>,
@@ -602,6 +603,7 @@ impl Config {
         identifiers("view", raw.views.iter().map(|v| &v.name))?;
 
         let (feeds, sources) = feeds_and_sources(raw.feeds)?;
+        slots_fit(&feeds)?;
         identifiers("source", sources.iter().map(|s| &s.id))?;
         let sinks = raw
             .sinks
@@ -717,6 +719,30 @@ fn kind_of(f: &RawFeed) -> Result<FeedKind, String> {
             "feed {id}: unknown type {other:?}, expected couchdb, mongodb or postgres"
         )),
     }
+}
+
+/// The name of the replication slot and the publication of a Postgres feed.
+/// Postgres allows lower case letters, digits and `_`, up to 63 characters.
+pub fn slot_name(feed: &str) -> String {
+    format!("c2s_{}", feed.to_ascii_lowercase())
+}
+
+/// A Postgres feed has a slot of its own, and its name has to fit. Two
+/// feed ids that differ only in case are refused already, so slots do not clash.
+fn slots_fit(feeds: &[Feed]) -> Result<(), String> {
+    for feed in feeds
+        .iter()
+        .filter(|f| matches!(f.kind, FeedKind::Postgres { .. }))
+    {
+        let slot = slot_name(&feed.id);
+        if slot.len() > 63 {
+            return Err(format!(
+                "feed {}: its replication slot name {slot} is over 63 characters, so the feed id has to be 59 or fewer",
+                feed.id
+            ));
+        }
+    }
+    Ok(())
 }
 
 /// The selector as the feed reads it.

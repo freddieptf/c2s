@@ -3,7 +3,7 @@
 use std::sync::Arc;
 
 use c2s_core::{Batch, Status};
-use c2s_engine::config::{Feed, FeedKind};
+use c2s_engine::config::{slot_name, Feed, FeedKind};
 use c2s_source::CouchSource;
 use c2s_source_mongo::MongoSource;
 use c2s_source_postgres::{PostgresSource, Table};
@@ -43,7 +43,7 @@ impl Reader {
                     name: table.clone(),
                     id_column: id_column.clone(),
                     doc_column: doc_column.clone(),
-                    slot: format!("c2s_{}", feed.id.to_ascii_lowercase()),
+                    slot: slot_name(&feed.id),
                 };
                 PostgresSource::connect(&feed.connection, table, &feed.selector)
                     .await
