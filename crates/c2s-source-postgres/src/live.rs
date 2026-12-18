@@ -433,3 +433,35 @@ async fn a_row_with_the_id_zero_does_not_send_the_read_back_to_the_front() {
     task.abort();
     f.done().await;
 }
+
+/// A publication left from a feed that read another table is not reused.
+#[tokio::test]
+async fn a_publication_left_for_another_table_is_replaced() {
+    let Some(f) = Fixture::new("text").await else {
+        return;
+    };
+    f.run(&format!(
+        "CREATE TABLE {}.other (id text PRIMARY KEY, doc jsonb)",
+        f.schema
+    ))
+    .await;
+    // The feed read the first table, and now `table:` names the second.
+    let before = f.source("{}", 100).await;
+    before.first_position().await.unwrap();
+    let moved = Table {
+        name: format!("{}.other", f.schema),
+        ..f.table.clone()
+    };
+    let source = PostgresSource::connect(&f.connection, moved, "{}")
+        .await
+        .unwrap();
+    let start = source.first_position().await.unwrap();
+    f.run(&format!(
+        "INSERT INTO {} VALUES ('old', '{{}}'); INSERT INTO {}.other VALUES ('new', '{{}}')",
+        f.name(),
+        f.schema
+    ))
+    .await;
+    assert_eq!(ids(&source.changes(&start).await.unwrap().changes), ["new"]);
+    f.done().await;
+}

@@ -182,18 +182,7 @@ impl PostgresSource {
         let client = self.client();
         let slot = &self.table.slot;
         let name: &str = slot;
-        let exists = client
-            .query_opt("SELECT 1 FROM pg_publication WHERE pubname = $1", &[&name])
-            .await
-            .map_err(backend)?;
-        if exists.is_none() {
-            let make = format!(
-                "CREATE PUBLICATION {} FOR TABLE {}",
-                quote_ident(slot),
-                self.table.sql_name()
-            );
-            client.batch_execute(&make).await.map_err(backend)?;
-        }
+        self.publish(&client).await?;
         client
             .query(
                 "SELECT pg_drop_replication_slot($1::name)
@@ -210,6 +199,46 @@ impl PostgresSource {
             .await
             .map_err(backend)?;
         Ok(made.get(0))
+    }
+
+    /// Makes sure the publication has this table and no other. One left from
+    /// a feed that read another table is replaced, as the slot is.
+    async fn publish(&self, client: &Client) -> Result<(), Error> {
+        let name: &str = &self.table.slot;
+        let table = self.table.sql_name();
+        let wanted = client
+            .query_one(
+                "SELECT n.nspname::text, c.relname::text FROM pg_class c
+                 JOIN pg_namespace n ON n.oid = c.relnamespace WHERE c.oid = $1::text::regclass",
+                &[&table],
+            )
+            .await
+            .map_err(backend)?;
+        let wanted: (String, String) = (wanted.get(0), wanted.get(1));
+        let exists = client
+            .query_opt("SELECT 1 FROM pg_publication WHERE pubname = $1", &[&name])
+            .await
+            .map_err(backend)?
+            .is_some();
+        if exists {
+            let published = client
+                .query(
+                    "SELECT schemaname::text, tablename::text FROM pg_publication_tables
+                     WHERE pubname = $1",
+                    &[&name],
+                )
+                .await
+                .map_err(backend)?;
+            let published: Vec<(String, String)> =
+                published.iter().map(|r| (r.get(0), r.get(1))).collect();
+            if published == [wanted] {
+                return Ok(());
+            }
+            let drop = format!("DROP PUBLICATION {}", quote_ident(name));
+            client.batch_execute(&drop).await.map_err(backend)?;
+        }
+        let make = format!("CREATE PUBLICATION {} FOR TABLE {table}", quote_ident(name));
+        client.batch_execute(&make).await.map_err(backend)
     }
 
     /// The changes after `since`, a log position. Returns what the table's
