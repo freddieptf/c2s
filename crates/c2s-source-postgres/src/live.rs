@@ -161,17 +161,27 @@ async fn the_next_request_continues_and_the_server_is_told_what_was_applied() {
         ids(&source.changes(&idle.seq).await.unwrap().changes),
         ["c"]
     );
-    // Asking after `second.seq` confirmed it, so the slot let go of what came before.
-    let confirmed: String = f
-        .admin
-        .query_one(
-            "SELECT confirmed_flush_lsn::text FROM pg_replication_slots WHERE slot_name = $1",
-            &[&f.table.slot.as_str()],
-        )
-        .await
-        .unwrap()
-        .get(0);
-    assert!(lsn::parse(&confirmed).unwrap() >= lsn::parse(&second.seq).unwrap());
+    // Asking does not confirm anything: the slot still holds what came before.
+    let confirmed = |f: &Fixture| {
+        let admin = f.admin.clone();
+        let slot = f.table.slot.clone();
+        async move {
+            let text: String = admin
+                .query_one(
+                    "SELECT confirmed_flush_lsn::text FROM pg_replication_slots WHERE slot_name = $1",
+                    &[&slot.as_str()],
+                )
+                .await
+                .unwrap()
+                .get(0);
+            lsn::parse(&text).unwrap()
+        }
+    };
+    let before = confirmed(&f).await;
+    assert!(before < lsn::parse(&second.seq).unwrap());
+    // Told that `second.seq` is stored, the slot lets go of what came before.
+    source.confirmer().done(&second.seq).await;
+    assert!(confirmed(&f).await >= lsn::parse(&second.seq).unwrap());
     f.done().await;
 }
 
@@ -463,5 +473,92 @@ async fn a_publication_left_for_another_table_is_replaced() {
     ))
     .await;
     assert_eq!(ids(&source.changes(&start).await.unwrap().changes), ["new"]);
+    f.done().await;
+}
+
+/// The reader runs ahead of the engine. A crash then leaves the engine at the
+/// position it stored, which is behind the reader's. The server must still
+/// have everything after the engine's position.
+#[tokio::test]
+async fn a_reader_that_ran_ahead_of_the_engine_loses_nothing_when_it_restarts() {
+    let Some(f) = Fixture::new("text").await else {
+        return;
+    };
+    let source = f.source("{}", 100).await;
+    let stored = source.first_position().await.unwrap();
+    let t = f.name();
+    f.run(&format!("INSERT INTO {t} VALUES ('a', '{{}}')"))
+        .await;
+    // The reader takes the first batch and goes on, as `spawn` does.
+    let first = source.changes(&stored).await.unwrap();
+    assert_eq!(ids(&first.changes), ["a"]);
+    f.run(&format!("INSERT INTO {t} VALUES ('b', '{{}}')"))
+        .await;
+    let second = source.changes(&first.seq).await.unwrap();
+    assert_eq!(ids(&second.changes), ["b"]);
+    // The engine stored neither batch, and the process dies. The next run
+    // starts from what the engine stored.
+    drop(source);
+    let again = f.source("{}", 100).await;
+    let mut got = vec![];
+    let mut position = stored;
+    for _ in 0..3 {
+        let batch = again.changes(&position).await.unwrap();
+        got.extend(batch.changes.into_iter().map(|c| c.id));
+        position = batch.seq;
+    }
+    assert_eq!(got, ["a", "b"]);
+    f.done().await;
+}
+
+/// A quiet table on a busy server must not hold the server's log forever.
+#[tokio::test]
+async fn an_idle_reader_lets_the_server_go_of_the_log_once_all_is_stored() {
+    let Some(f) = Fixture::new("text").await else {
+        return;
+    };
+    let source = f.source("{}", 100).await;
+    let confirmer = source.confirmer();
+    let start = source.first_position().await.unwrap();
+    // The table never changes, but the server's log moves on.
+    f.admin
+        .batch_execute(
+            "CREATE TABLE IF NOT EXISTS other_noise (n int); INSERT INTO other_noise VALUES (1)",
+        )
+        .await
+        .unwrap();
+    let idle = source.changes(&start).await.unwrap();
+    assert!(idle.changes.is_empty());
+    let at = lsn::parse(&idle.seq).unwrap();
+    assert!(at > lsn::parse(&start).unwrap());
+    // Nothing was sent, so the position is safe to confirm.
+    confirmer.idle(at, 0).await;
+    let text: String = f
+        .admin
+        .query_one(
+            "SELECT confirmed_flush_lsn::text FROM pg_replication_slots WHERE slot_name = $1",
+            &[&f.table.slot.as_str()],
+        )
+        .await
+        .unwrap()
+        .get(0);
+    assert!(lsn::parse(&text).unwrap() >= at);
+    // With a batch sent and not stored, it waits.
+    let before = lsn::parse(&text).unwrap();
+    confirmer.idle(at + 1000, at + 500).await;
+    let again: String = f
+        .admin
+        .query_one(
+            "SELECT confirmed_flush_lsn::text FROM pg_replication_slots WHERE slot_name = $1",
+            &[&f.table.slot.as_str()],
+        )
+        .await
+        .unwrap()
+        .get(0);
+    assert_eq!(lsn::parse(&again).unwrap(), before);
+    f.admin
+        .batch_execute("DROP TABLE other_noise")
+        .await
+        .unwrap();
     f.done().await;
 }

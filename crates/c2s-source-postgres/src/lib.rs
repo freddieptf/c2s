@@ -13,6 +13,7 @@
 
 use std::collections::HashMap;
 use std::fmt;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
@@ -80,7 +81,8 @@ impl Table {
 }
 
 pub struct PostgresSource {
-    client: Mutex<Arc<Client>>,
+    client: Shared,
+    confirmer: Confirmer,
     connection: Connection,
     table: Table,
     /// The type of the id column, as SQL, for comparing ids by what they are.
@@ -108,6 +110,13 @@ async fn open(connection: &Connection) -> Result<Arc<Client>, Error> {
 
 type Param<'a> = &'a (dyn ToSql + Sync);
 
+/// The connection, which the reader and the `Confirmer` both use, and which
+/// is swapped for a fresh one when it fails.
+type Shared = Arc<Mutex<Arc<Client>>>;
+
+/// The most rows one request for changes asks the server for.
+const MAX_PEEK: i32 = 1 << 20;
+
 impl PostgresSource {
     /// `selector` is a JSON object that wanted documents contain, such as
     /// `{"kind": "order"}`. `{}` wants all of them.
@@ -123,8 +132,10 @@ impl PostgresSource {
         }
         let client = open(connection).await?;
         let id_type = check(&client, &table).await?;
+        let client: Shared = Arc::new(Mutex::new(client));
         Ok(Self {
-            client: Mutex::new(client),
+            confirmer: Confirmer::new(client.clone(), &table.slot),
+            client,
             connection: connection.clone(),
             table,
             id_type,
@@ -164,6 +175,14 @@ impl PostgresSource {
 
     fn client(&self) -> Arc<Client> {
         self.client.lock().unwrap().clone()
+    }
+
+    /// What tells the server that a position is stored, so it can let go of
+    /// the log before it. The reader runs ahead of the engine, so it cannot
+    /// say so itself: a position confirmed before the engine stored it is lost
+    /// if the process stops.
+    pub fn confirmer(&self) -> Confirmer {
+        self.confirmer.clone()
     }
 
     /// Opens the connection again, reading the address and credentials
@@ -245,29 +264,64 @@ impl PostgresSource {
     /// transactions after it did, whole transactions at a time, and the
     /// position to continue from. Without a long poll to lean on, an empty
     /// answer comes at once.
+    ///
+    /// Nothing is confirmed to the server here, so it hands out again what
+    /// the engine has not stored yet. Transactions that end at or before
+    /// `since` are skipped, since the caller has them.
     pub async fn changes(&self, since: &str) -> Result<Batch, Error> {
         let since_lsn = lsn::parse(since)
             .ok_or_else(|| Error::Data(format!("position {since:?} is not a log position")))?;
         let client = self.client();
         let slot: &str = &self.table.slot;
-        self.confirm(&client, slot, since_lsn).await?;
         let horizon: String = client
             .query_one("SELECT pg_current_wal_lsn()::text", &[])
             .await
             .map_err(backend)?
             .get(0);
-        let rows = client
-            .query(
-                "SELECT lsn::text, data FROM pg_logical_slot_peek_binary_changes(
-                     $1::name, NULL, $2::int, 'proto_version', '1', 'publication_names', $3::text)",
-                &[&slot, &(self.limit as i32), &slot],
-            )
-            .await
-            .map_err(backend)?;
+        // The server counts what it sends again too. If all of an answer is
+        // skipped, ask for more.
+        let mut limit = self.limit as i32;
+        let (changes, end, seen) = loop {
+            let rows = client
+                .query(
+                    "SELECT lsn::text, data FROM pg_logical_slot_peek_binary_changes(
+                         $1::name, NULL, $2::int, 'proto_version', '1', 'publication_names', $3::text)",
+                    &[&slot, &limit, &slot],
+                )
+                .await
+                .map_err(backend)?;
+            let (changes, end) = self.read(&client, &rows, since_lsn).await?;
+            let all = (rows.len() as i32) < limit || limit >= MAX_PEEK;
+            if end.is_some() || all {
+                break (changes, end, !rows.is_empty());
+            }
+            limit = limit.saturating_mul(2).min(MAX_PEEK);
+        };
+        let seq = match end {
+            Some(end) => lsn::format(end),
+            // Nothing in the table changed: the log moved on without it.
+            None if !seen && lsn::parse(&horizon).is_some_and(|h| h > since_lsn) => horizon,
+            None => since.to_string(),
+        };
+        self.answered();
+        Ok(Batch { seq, changes })
+    }
+
+    /// What the rows of the stream say, for the transactions that end after
+    /// `since`, and where the last of them ends.
+    async fn read(
+        &self,
+        client: &Client,
+        rows: &[tokio_postgres::Row],
+        since: u64,
+    ) -> Result<(Vec<DocChange>, Option<u64>), Error> {
         let mut relations: HashMap<u32, Columns> = HashMap::new();
         let mut changes = vec![];
         let mut end = None;
-        for row in &rows {
+        // The changes of the transaction being read, kept until it ends.
+        let mut txn = vec![];
+        let mut truncated = false;
+        for row in rows {
             let at: String = row.get(0);
             let data: Vec<u8> = row.get(1);
             let at = lsn::parse(&at).unwrap_or(0);
@@ -277,73 +331,43 @@ impl PostgresSource {
                 }
                 Message::Insert { relation, new } => {
                     let cols = known(&relations, relation)?;
-                    changes.extend(self.row(&client, cols, &new, at, true).await?);
+                    txn.extend(self.row(client, cols, &new, at, true).await?);
                 }
                 Message::Update { relation, old, new } => {
                     let cols = known(&relations, relation)?;
                     if let Some(gone) = old.as_ref().and_then(|o| moved(cols, o, &new)) {
-                        changes.push(deletion(gone, at));
+                        txn.push(deletion(gone, at));
                     }
-                    changes.extend(self.row(&client, cols, &new, at, false).await?);
+                    txn.extend(self.row(client, cols, &new, at, false).await?);
                 }
                 Message::Delete { relation, old } => {
                     let cols = known(&relations, relation)?;
-                    changes.push(deletion(id_of(cols, &old)?, at));
+                    txn.push(deletion(id_of(cols, &old)?, at));
                 }
-                Message::Truncate => {
-                    return Err(Error::Data(format!(
-                        "table {} was truncated, which cannot be followed. Delete the state \
-                         file and each sink's tables to start over",
-                        self.table.name
-                    )))
+                Message::Truncate => truncated = true,
+                Message::Commit { end_lsn } => {
+                    if end_lsn > since {
+                        if truncated {
+                            return Err(self.truncated());
+                        }
+                        changes.append(&mut txn);
+                        end = Some(end_lsn);
+                    }
+                    txn.clear();
+                    truncated = false;
                 }
-                Message::Commit { end_lsn } => end = Some(end_lsn),
                 Message::Other => {}
             }
         }
-        let seq = match end {
-            Some(end) => lsn::format(end),
-            // Nothing in the table changed: the log moved on without it.
-            None if lsn::parse(&horizon).is_some_and(|h| h > since_lsn) && rows.is_empty() => {
-                horizon
-            }
-            None => since.to_string(),
-        };
-        self.answered();
-        Ok(Batch { seq, changes })
+        Ok((changes, end))
     }
 
-    /// Tells the server that everything up to `since` is applied, so that it
-    /// can let go of the log before it.
-    async fn confirm(&self, client: &Client, slot: &str, since: u64) -> Result<(), Error> {
-        let confirmed = client
-            .query_opt(
-                "SELECT confirmed_flush_lsn::text FROM pg_replication_slots WHERE slot_name = $1",
-                &[&slot],
-            )
-            .await
-            .map_err(backend)?
-            .ok_or_else(|| {
-                Error::Data(format!(
-                    "replication slot {slot} does not exist. Delete the state file and each \
-                     sink's tables to start over"
-                ))
-            })?;
-        let confirmed: Option<String> = confirmed.get(0);
-        let behind = confirmed
-            .as_deref()
-            .and_then(lsn::parse)
-            .is_none_or(|c| since > c);
-        if behind {
-            client
-                .query_one(
-                    "SELECT pg_replication_slot_advance($1::name, $2::text::pg_lsn)::text",
-                    &[&slot, &lsn::format(since)],
-                )
-                .await
-                .map_err(backend)?;
-        }
-        Ok(())
+    fn truncated(&self) -> Error {
+        Error::Data(format!(
+            "table {} was truncated, which cannot be followed. Delete the state \
+             file and each sink's tables to start over",
+            self.table.name
+        ))
     }
 
     /// Which place in a row of the stream holds the id and the document.
@@ -482,6 +506,8 @@ impl PostgresSource {
         let (sender, receiver) = mpsc::channel(ahead.max(1));
         let task = tokio::spawn(async move {
             let mut since = since;
+            // The last position given out in a batch with changes.
+            let mut sent = 0;
             let mut backoff = self.timing.retry_initial;
             while !sender.is_closed() {
                 let started = Instant::now();
@@ -490,12 +516,17 @@ impl PostgresSource {
                         backoff = self.timing.retry_initial;
                         since = batch.seq.clone();
                         if batch.changes.is_empty() {
+                            let position = lsn::parse(&since).unwrap_or(0);
+                            self.confirmer.idle(position, sent).await;
                             let spent = started.elapsed();
                             if spent < self.timing.idle_gap {
                                 tokio::time::sleep(self.timing.idle_gap - spent).await;
                             }
-                        } else if sender.send(batch).await.is_err() {
-                            return;
+                        } else {
+                            sent = lsn::parse(&batch.seq).unwrap_or(sent);
+                            if sender.send(batch).await.is_err() {
+                                return;
+                            }
                         }
                     }
                     Err(err) => {
@@ -511,6 +542,92 @@ impl PostgresSource {
         });
         (receiver, task)
     }
+}
+
+/// Tells the server which positions the engine has stored.
+#[derive(Clone)]
+pub struct Confirmer {
+    client: Shared,
+    slot: String,
+    /// The highest position the engine has stored.
+    stored: Arc<AtomicU64>,
+    /// The highest position the server was told about.
+    told: Arc<AtomicU64>,
+}
+
+impl Confirmer {
+    fn new(client: Shared, slot: &str) -> Self {
+        Self {
+            client,
+            slot: slot.to_string(),
+            stored: Arc::new(AtomicU64::new(0)),
+            told: Arc::new(AtomicU64::new(0)),
+        }
+    }
+
+    /// Everything up to `seq` is stored. A failure is only logged: the server
+    /// keeps more of the log, and the next call catches up.
+    pub async fn done(&self, seq: &str) {
+        let Some(at) = lsn::parse(seq) else {
+            return;
+        };
+        self.stored.fetch_max(at, Ordering::SeqCst);
+        self.tell(at).await;
+    }
+
+    /// The reader found nothing new up to `position`, and `sent` is the last
+    /// position it gave out. If the engine has stored that, nothing is in
+    /// flight, and the log up to `position` can go. Otherwise it waits.
+    async fn idle(&self, position: u64, sent: u64) {
+        if self.stored.load(Ordering::SeqCst) >= sent {
+            self.tell(position).await;
+        }
+    }
+
+    async fn tell(&self, at: u64) {
+        if at <= self.told.load(Ordering::SeqCst) {
+            return;
+        }
+        let client = self.client.lock().unwrap().clone();
+        match advance(&client, &self.slot, at).await {
+            Ok(()) => {
+                self.told.fetch_max(at, Ordering::SeqCst);
+            }
+            Err(e) => warn!("could not tell the server what was stored, it keeps the log: {e}"),
+        }
+    }
+}
+
+/// Moves the slot forward to `to`, if it is not there already.
+async fn advance(client: &Client, slot: &str, to: u64) -> Result<(), Error> {
+    let confirmed = client
+        .query_opt(
+            "SELECT confirmed_flush_lsn::text FROM pg_replication_slots WHERE slot_name = $1",
+            &[&slot],
+        )
+        .await
+        .map_err(backend)?
+        .ok_or_else(|| {
+            Error::Data(format!(
+                "replication slot {slot} does not exist. Delete the state file and each \
+                 sink's tables to start over"
+            ))
+        })?;
+    let confirmed: Option<String> = confirmed.get(0);
+    let behind = confirmed
+        .as_deref()
+        .and_then(lsn::parse)
+        .is_none_or(|c| to > c);
+    if behind {
+        client
+            .query_one(
+                "SELECT pg_replication_slot_advance($1::name, $2::text::pg_lsn)::text",
+                &[&slot, &lsn::format(to)],
+            )
+            .await
+            .map_err(backend)?;
+    }
+    Ok(())
 }
 
 /// Where the id and the document are in the rows of the stream.

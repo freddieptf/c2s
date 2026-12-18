@@ -132,6 +132,7 @@ async fn follow(engine: Arc<Engine>, feed: Feed) -> Result<(), String> {
         .unwrap_or_else(|| "0".into());
     let status: Arc<Status> = engine.status();
     let source = Reader::open(&feed).await?.report(status.clone(), &id);
+    let confirmer = source.confirmer();
     let (mut batches, _task) = source.spawn(since.clone(), 2);
     info!("feed {id} starts at {since}");
     while let Some(batch) = batches.recv().await {
@@ -142,6 +143,9 @@ async fn follow(engine: Arc<Engine>, feed: Feed) -> Result<(), String> {
             .apply_batch(&id, &batch)
             .await
             .map_err(|e| format!("feed {id}: {e}"))?;
+        if let Some(confirmer) = &confirmer {
+            confirmer.done(&batch.seq).await;
+        }
         status.feed_applied(&id, count);
         info!("feed {id}: applied {count} changes as batch {number}");
     }

@@ -71,6 +71,15 @@ impl Reader {
         }
     }
 
+    /// Tells the source that a position is stored, if it needs to know. A
+    /// Postgres slot keeps the server's log until it is told.
+    pub fn confirmer(&self) -> Option<c2s_source_postgres::Confirmer> {
+        match self {
+            Reader::Postgres(source) => Some(source.confirmer()),
+            _ => None,
+        }
+    }
+
     pub fn report(self, status: Arc<Status>, feed: &str) -> Self {
         match self {
             Reader::Couch(source) => Reader::Couch(source.report(status, feed)),
