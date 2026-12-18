@@ -268,6 +268,25 @@ fn coerce(ty: ColumnType, value: &Value) -> Result<Value, String> {
     })
 }
 
+/// Whether `YYYY-MM-DD` is a day that exists. Leap seconds are not accepted
+/// either, since the databases do not agree on them.
+fn real_date(date: &str) -> bool {
+    let number = |s: &str| s.parse::<u32>().unwrap_or(0);
+    let mut parts = date.split('-').map(number);
+    let (Some(year), Some(month), Some(day)) = (parts.next(), parts.next(), parts.next()) else {
+        return false;
+    };
+    let leap = year % 4 == 0 && (year % 100 != 0 || year % 400 == 0);
+    let days = match month {
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+        4 | 6 | 9 | 11 => 30,
+        2 if leap => 29,
+        2 => 28,
+        _ => return false,
+    };
+    year >= 1 && (1..=days).contains(&day)
+}
+
 /// `YYYY-MM-DD HH:MM:SS[.fff]`, from the forms described on [`ColumnType::Timestamp`].
 fn timestamp(text: &str) -> Result<String, String> {
     let bad =
@@ -285,6 +304,7 @@ fn timestamp(text: &str) -> Result<String, String> {
         (d.next(), d.next(), d.next(), d.next()),
         (Some(y), Some(m), Some(day), None) if digits(y, 4) && digits(m, 2) && digits(day, 2)
     );
+    let date_ok = date_ok && real_date(date);
     let (clock, fraction) = match time.split_once('.') {
         Some((clock, fraction)) => (clock, Some(fraction)),
         None => (time, None),
@@ -297,7 +317,7 @@ fn timestamp(text: &str) -> Result<String, String> {
         && parts.iter().all(|p| digits(p, 2))
         && parts[0] < "24"
         && parts[1] < "60"
-        && parts[2] < "61"
+        && parts[2] < "60"
         && fraction.is_none_or(|f| !f.is_empty() && f.bytes().all(|b| b.is_ascii_digit()));
     if !date_ok || !time_ok || d.next().is_some() {
         return Err(bad());
@@ -386,6 +406,9 @@ mod tests {
             other => panic!("{other:?}"),
         };
         assert_eq!(ok("2026-01-10"), "2026-01-10 00:00:00");
+        assert_eq!(ok("2024-02-29"), "2024-02-29 00:00:00");
+        assert_eq!(ok("2000-02-29"), "2000-02-29 00:00:00");
+        assert!(coerce(T::Timestamp, &Text("1900-02-29".into())).is_err());
         assert_eq!(ok("2026-01-10T08:30"), "2026-01-10 08:30:00");
         assert_eq!(ok("2026-01-10T08:30:15.250Z"), "2026-01-10 08:30:15.250");
         for bad in [
@@ -393,6 +416,13 @@ mod tests {
             "10/01/2026",
             "2026-1-10",
             "2026-01-10 25:00",
+            "2026-02-31",
+            "2026-13-45",
+            "2026-00-10",
+            "2026-04-31",
+            "2025-02-29",
+            "0000-01-01",
+            "2026-01-01 23:59:60",
             "",
         ] {
             assert!(coerce(T::Timestamp, &Text(bad.into())).is_err(), "{bad}");
