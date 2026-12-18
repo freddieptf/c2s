@@ -311,3 +311,32 @@ async fn ids_of_two_kinds_in_one_collection_are_refused() {
     assert!(error.to_string().contains("more than one kind"), "{error}");
     f.done().await;
 }
+
+/// A collection that already mixes ids is refused when a reader is made,
+/// before anything is read. And a reader made later knows the kind of what is
+/// stored, so a string id arriving in a numeric collection is caught by a
+/// reader that has not seen a number itself.
+#[tokio::test]
+async fn the_kind_of_the_stored_ids_is_known_when_a_reader_is_made() {
+    let Some(f) = Fixture::new("{}", 100).await else {
+        return;
+    };
+    let connection = connection().unwrap();
+    f.docs
+        .insert_many([doc! { "_id": 1_i32 }, doc! { "_id": 2_i64 }])
+        .await
+        .unwrap();
+    let late = MongoSource::connect(&connection, f.database.name(), "docs", "{}")
+        .await
+        .unwrap();
+    let start = late.first_position().await.unwrap();
+    f.docs.insert_one(doc! { "_id": "x" }).await.unwrap();
+    let error = late.changes(&start).await.unwrap_err();
+    assert!(error.to_string().contains("more than one kind"), "{error}");
+    // Now the collection mixes, and a new reader says so at once.
+    let error = MongoSource::connect(&connection, f.database.name(), "docs", "{}")
+        .await
+        .unwrap_err();
+    assert!(error.to_string().contains("more than one kind"), "{error}");
+    f.done().await;
+}

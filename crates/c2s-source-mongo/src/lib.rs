@@ -184,7 +184,7 @@ impl MongoSource {
         let wanted: serde_json::Value = serde_json::from_str(selector)
             .map_err(|e| Error::Data(format!("selector is not valid JSON: {e}")))?;
         let stage = filter::for_stream(&wanted).map_err(Error::Data)?;
-        Ok(Self {
+        let source = Self {
             client: Mutex::new(client(connection).await?),
             connection: connection.clone(),
             database: database.to_string(),
@@ -195,7 +195,44 @@ impl MongoSource {
             timing: Timing::default(),
             ids: convert::IdKinds::default(),
             report: None,
-        })
+        };
+        source.learn_id_kind().await?;
+        Ok(source)
+    }
+
+    /// Looks at the ids the collection has now. Each reader checks the ids it
+    /// sees against the first kind, but the initial read and the stream see
+    /// different documents, and a restart forgets. So every reader starts out
+    /// knowing the kind of what is stored, and a collection that already mixes
+    /// kinds is refused before anything is read.
+    async fn learn_id_kind(&self) -> Result<(), Error> {
+        let mongo = |e: mongodb::error::Error| Error::Mongo(e.to_string());
+        let first = self
+            .collection()
+            .find_one(self.filter.clone())
+            .sort(doc! { "_id": 1 })
+            .projection(doc! { "_id": 1 })
+            .await
+            .map_err(mongo)?;
+        let Some(id) = first.as_ref().and_then(|d| d.get("_id")) else {
+            return Ok(());
+        };
+        self.ids.check(id).map_err(Error::Data)?;
+        let Some(types) = convert::id_types(id) else {
+            return Ok(());
+        };
+        let other =
+            doc! { "$and": [self.filter.clone(), { "_id": { "$not": { "$type": types } } }] };
+        let found = self
+            .collection()
+            .find_one(other)
+            .projection(doc! { "_id": 1 })
+            .await
+            .map_err(mongo)?;
+        if let Some(id) = found.as_ref().and_then(|d| d.get("_id")) {
+            self.ids.check(id).map_err(Error::Data)?;
+        }
+        Ok(())
     }
 
     /// The most changes returned by one request.
