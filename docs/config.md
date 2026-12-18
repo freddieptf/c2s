@@ -208,9 +208,14 @@ Give each aggregate exactly one of the six functions. Groups with no documents l
 
 `count` and `sum` are kept by adding up each batch's changes. The others keep a little state of their own, also updated from the changes only:
 
-- `avg` keeps a sum and a count next to the column.
+- Sums and averages of `real` values are kept by adding and subtracting each change, so floating point rounding builds up over many changes: a group can show a sum that no set of rows would give exactly (0.1 + 0.2 - 0.2 is not 0.1). Integer sums are exact.
+- `avg` keeps a sum and a count next to the column. The sum is real even for integers, so it is exact only up to 2^53.
 - `min` and `max` keep only the extreme. A new value is merged into it. When a removed document held the stored extreme, that group is read again from the stored rows of the source, through an index on the group keys. The group expressions must give the same result every time they are evaluated.
 - `count_distinct` keeps a table of every distinct value in each group, with how many documents hold it, because a value can only be dropped once nobody holds it. On a column that differs in every document that is about one row per document.
+
+## A sink that lost its place
+
+Each sink keeps its own position in a table next to the view's tables. If a sink's position is gone or older than what the outbox still holds (a restore from a backup, a dropped position table), c2s sends it the whole view as inserts, and rows it holds that are no longer in the view are not removed. Empty the view's tables in that sink first, and the snapshot fills them.
 
 ## Changing the config
 

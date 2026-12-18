@@ -114,7 +114,9 @@ type Param<'a> = &'a (dyn ToSql + Sync);
 /// is swapped for a fresh one when it fails.
 type Shared = Arc<Mutex<Arc<Client>>>;
 
-/// The most rows one request for changes asks the server for.
+/// The most rows one request for changes asks the server for. If all of that
+/// is already stored, the answer is empty, and the idle reader then confirms
+/// the position, which moves the slot past those rows for the next request.
 const MAX_PEEK: i32 = 1 << 20;
 
 impl PostgresSource {
