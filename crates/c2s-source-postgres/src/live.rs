@@ -3,6 +3,7 @@
 
 use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicU32, Ordering};
+use std::time::Duration;
 
 use c2s_core::{Connection, DocChange, Endpoint, SecretRef, TlsFiles};
 use serde_json::{json, Value};
@@ -399,5 +400,36 @@ async fn starting_again_replaces_the_slot_that_was_left() {
     // The new slot starts after what was there, so the old row is not a change.
     assert!(lsn::parse(&second).unwrap() > lsn::parse(&first).unwrap());
     assert!(source.changes(&second).await.unwrap().changes.is_empty());
+    f.done().await;
+}
+
+/// A row whose id is `0` is an id like any other. The position "from the
+/// front" must not be mistaken for the position after it.
+#[tokio::test]
+async fn a_row_with_the_id_zero_does_not_send_the_read_back_to_the_front() {
+    let Some(f) = Fixture::new("integer").await else {
+        return;
+    };
+    f.run(&format!(
+        "INSERT INTO {} VALUES (0, '{{}}'), (1, '{{}}'), (2, '{{}}')",
+        f.name()
+    ))
+    .await;
+    // One row to a page, so that the first page ends on the row with id 0.
+    let source = f.source("{}", 1).await;
+    let (mut batches, task) = source.spawn_to_end("0".into(), 1);
+    let mut got = vec![];
+    let finished = tokio::time::timeout(Duration::from_secs(10), async {
+        while let Some(batch) = batches.recv().await {
+            got.extend(batch.changes.into_iter().map(|c| c.id));
+            if got.len() > 10 {
+                break;
+            }
+        }
+    })
+    .await;
+    assert!(finished.is_ok(), "the read does not end");
+    assert_eq!(got, ["0", "1", "2"]);
+    task.abort();
     f.done().await;
 }

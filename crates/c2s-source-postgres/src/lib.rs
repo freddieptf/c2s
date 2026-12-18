@@ -386,7 +386,15 @@ impl PostgresSource {
             table = self.table.sql_name(),
             ty = self.id_type,
         );
-        let start: Option<&str> = (after != "0").then_some(after);
+        // "0" is the front. After a row the position is its id in quotes, which
+        // is never "0", whatever the ids are.
+        let start: Option<String> = match after {
+            "0" => None,
+            quoted => Some(
+                serde_json::from_str(quoted)
+                    .map_err(|e| Error::Data(format!("position {quoted:?} is not an id: {e}")))?,
+            ),
+        };
         let wanted = self.filter.to_string();
         let params: [Param; 3] = [&start, &wanted, &(i64::from(self.limit))];
         let rows = self.client().query(&sql, &params).await.map_err(backend)?;
@@ -397,9 +405,10 @@ impl PostgresSource {
                 .map_err(|e| Error::Data(format!("document {id} is not JSON: {e}")))?;
             changes.push(document(id, doc, "0-read".into()));
         }
-        let seq = changes
-            .last()
-            .map_or_else(|| after.to_string(), |c| c.id.clone());
+        let seq = changes.last().map_or_else(
+            || after.to_string(),
+            |c| Value::String(c.id.clone()).to_string(),
+        );
         self.answered();
         Ok(Batch { seq, changes })
     }
