@@ -12,6 +12,7 @@ changes ─▶ source ─▶ engine ─▶ outbox ─▶ sinks
 | Source | `type` | Follows | Notes |
 |---|---|---|---|
 | CouchDB | `couchdb` (the default) | The `_changes` feed | Anything that speaks the same protocol works too. |
+| Postgres table | `postgres` | A table with a `jsonb` document in each row, through logical decoding | Needs `wal_level = logical` and a slot of its own. See [Postgres table feeds](docs/config.md#postgres-table-feeds). |
 | MongoDB | `mongodb` | A change stream on one collection | Needs a replica set or a sharded cluster. What the collection holds already is read from the front, as a job. See [MongoDB feeds](docs/config.md#mongodb-feeds). |
 
 ## Supported sinks
@@ -84,7 +85,7 @@ The pages carry counts and times, never addresses, passwords or documents. They 
 
 ## Config
 
-Copy an example from [`examples/`](examples) to `stream.yml` (ignored by git) and edit it. [`full.yml`](examples/full.yml) shows every kind of key. The others are short and each shows one thing: [`minimal.yml`](examples/minimal.yml), [`aggregates.yml`](examples/aggregates.yml), [`join.yml`](examples/join.yml), [`two-databases.yml`](examples/two-databases.yml), [`postgres-and-duckdb.yml`](examples/postgres-and-duckdb.yml), [`secure-connections.yml`](examples/secure-connections.yml), [`monitoring.yml`](examples/monitoring.yml), [`mongodb.yml`](examples/mongodb.yml). [`docs/config.md`](docs/config.md) describes every key, joins and aggregates, and which changes can be made once state exists.
+Copy an example from [`examples/`](examples) to `stream.yml` (ignored by git) and edit it. [`full.yml`](examples/full.yml) shows every kind of key. The others are short and each shows one thing: [`minimal.yml`](examples/minimal.yml), [`aggregates.yml`](examples/aggregates.yml), [`join.yml`](examples/join.yml), [`two-databases.yml`](examples/two-databases.yml), [`postgres-and-duckdb.yml`](examples/postgres-and-duckdb.yml), [`secure-connections.yml`](examples/secure-connections.yml), [`monitoring.yml`](examples/monitoring.yml), [`mongodb.yml`](examples/mongodb.yml) and [`postgres-source.yml`](examples/postgres-source.yml). [`docs/config.md`](docs/config.md) describes every key, joins and aggregates, and which changes can be made once state exists.
 
 ## Limits
 

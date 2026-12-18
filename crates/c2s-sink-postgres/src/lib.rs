@@ -99,8 +99,8 @@ fn tls_connector(tls: &TlsFiles) -> Result<MakeTlsConnector, SinkError> {
 
 /// Connects, and keeps the connection going in the background. The address,
 /// the credentials and the certificates are read again every time, so that
-/// rotated ones are used.
-async fn open(connection: &Connection) -> Result<Client, SinkError> {
+/// rotated ones are used. Other crates that talk to Postgres use this too.
+pub async fn open(connection: &Connection) -> Result<Client, SinkError> {
     let config = settings(connection)?;
     let tls = tls_connector(&connection.tls)?;
     let (client, connection) = config.connect(tls).await.map_err(backend)?;

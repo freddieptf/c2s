@@ -1937,6 +1937,39 @@ fn a_feed_can_read_from_mongodb() {
 }
 
 #[test]
+fn a_feed_can_read_from_a_postgres_table() {
+    let postgres = |extra: &str| {
+        let text = yaml(":memory:", &[ITEMS]).replace(
+            "    selector: '{\"selector\": {\"type\": \"item\"}}'",
+            &format!("    type: postgres\n    selector: '{{\"type\": \"item\"}}'{extra}"),
+        );
+        Config::parse(&text)
+    };
+    let feed = postgres("\n    table: app.docs").unwrap().feeds.remove(0);
+    // The columns are `id` and `doc` unless the feed says otherwise.
+    assert_eq!(
+        feed.kind,
+        FeedKind::Postgres {
+            table: "app.docs".into(),
+            id_column: "id".into(),
+            doc_column: "doc".into()
+        }
+    );
+    let named = postgres("\n    table: docs\n    id_column: key\n    doc_column: body").unwrap();
+    assert!(matches!(
+        &named.feeds[0].kind,
+        FeedKind::Postgres { id_column, doc_column, .. } if id_column == "key" && doc_column == "body"
+    ));
+    assert!(postgres("").is_err());
+    assert!(postgres("\n    table: docs\n    database: d").is_err());
+    assert!(postgres("\n    table: docs\n    id_column: ''").is_err());
+    // A table is for a postgres feed only.
+    let text =
+        yaml(":memory:", &[ITEMS]).replace("  - id: item\n", "  - id: item\n    table: docs\n");
+    assert!(Config::parse(&text).is_err());
+}
+
+#[test]
 fn couchdb_feeds_take_no_database_and_types_are_checked() {
     let text = yaml(":memory:", &[ITEMS]);
     let plain = Config::parse(&text).unwrap();

@@ -8,7 +8,7 @@ The examples are in [`examples/`](../examples). Copy one to `stream.yml` (ignore
 |---|---|
 | `state` | Path of the engine's own SQLite file. Default `c2s-state.sqlite`. |
 | `sinks` | Output sinks. |
-| `feeds` | What to read, from CouchDB or MongoDB. |
+| `feeds` | What to read, from CouchDB, MongoDB or a Postgres table. |
 | `views` | Tables to maintain. |
 | `http` | Optional. Where to serve health checks and metrics, as `127.0.0.1:9090` or as the keys below. Without it, no port is opened. |
 
@@ -30,14 +30,15 @@ The examples are in [`examples/`](../examples). Copy one to `stream.yml` (ignore
 | `schema` | `postgres` only. Default `public`. |
 | connection keys | `postgres` only, and required there. See [Connections](../README.md#connections). |
 
-**`feeds[]`** — one stream of changes from one CouchDB database or one MongoDB collection
+**`feeds[]`** — one stream of changes from one CouchDB database, MongoDB collection or Postgres table
 
 | Key | Meaning |
 |---|---|
 | `id` | Feed name. Its position in the stream is stored under this name. |
-| `type` | `couchdb` (the default) or `mongodb`. |
+| `type` | `couchdb` (the default), `mongodb` or `postgres`. |
 | `database`, `collection` | `mongodb` only, and required there. A CouchDB address names its database. |
-| `selector` | CouchDB: JSON body of the `_changes` request, `{"selector": {...}}`. c2s adds `{"_deleted": true}` as an alternative, because a deleted document keeps no fields for a selector to match. MongoDB: a query filter, such as `{"kind": "order"}`. Use `{}` for every document. |
+| `table`, `id_column`, `doc_column` | `postgres` only. The table, as `name` or `schema.name`, and the columns that hold each row's id and its `jsonb` document. The columns default to `id` and `doc`. |
+| `selector` | CouchDB: JSON body of the `_changes` request, `{"selector": {...}}`. c2s adds `{"_deleted": true}` as an alternative, because a deleted document keeps no fields for a selector to match. MongoDB: a query filter, such as `{"kind": "order"}`. Postgres: a JSON object that wanted documents contain, as `doc @> selector` decides it. Use `{}` for every document. |
 | connection keys | Where the CouchDB address and credentials come from. See [Connections](../README.md#connections). The address is read from `CONN_STR` when none is given. |
 | `batch_size` | Changes asked of CouchDB at a time, 1 to 50000. Default 1000. Larger batches mean fewer round trips and more memory. A `like` feed takes its original's value unless it sets its own. |
 | `sources[]` | The types of documents the feed carries. |
@@ -85,6 +86,30 @@ feeds:
 - **Deletions** arrive as deletions. A document that is updated so that it no longer matches the selector is not seen as changed, which is how a CouchDB selector behaves too. `--reprocess` removes such rows.
 - **Revisions.** MongoDB documents have none, so the cluster time of a change takes their place when a job and the stream meet.
 - **Connection.** Everything goes in the address (`tls=true`, `authSource`, `replicaSet`, `tlsCertificateKeyFile`). `user_*`, `password_*` and `ca_file` can be used as well. The address is read again after every failed request.
+
+## Postgres table feeds
+
+For a table that keeps one JSON document in each row.
+
+```yaml
+feeds:
+  - id: records
+    type: postgres
+    table: app.documents       # id text primary key, doc jsonb
+    url_env: SOURCE_URL        # postgres://user:pass@host/db
+    selector: '{"kind": "order"}'
+    fields:
+      - {name: id, expr: "doc->>'_id'", type: text}
+```
+
+- **How it follows.** Through logical decoding. c2s makes a publication and a replication slot of its own, named `c2s_<feed id>` in lower case, and reads them with the slot's SQL functions over an ordinary connection. Changes arrive a whole transaction at a time, in order, and without polling the table. With nothing new it asks again every second.
+- **What the server needs.** `wal_level = logical` (a restart if it is not), a free replication slot (`max_replication_slots`), and a role that has `REPLICATION` or is a superuser and that can `SELECT` the table. The role also needs to own the table to create the publication, or the publication can be made beforehand with `CREATE PUBLICATION c2s_<feed id> FOR TABLE ...`.
+- **The slot holds the server's log.** The log is kept from the last position c2s confirmed. Stopping c2s for a while is safe, and the log is released as it catches up. A c2s that never comes back has to have its slot dropped with `SELECT pg_drop_replication_slot('c2s_<feed id>')`, or the disk fills.
+- **The table.** The id column has to be the primary key, so that a deletion says which row it was (or the table has `REPLICA IDENTITY FULL`). The document column has to be `jsonb`. A `TRUNCATE` stops the feed with a message, since it leaves no rows to say what was removed. To carry on, delete the state file and each sink's tables, which starts the feed over.
+- **Documents.** `doc` is the document, with `_id` added as the text of the id column. A row that stops matching the selector, or whose id changes, is removed from the stored rows.
+- **First run.** The slot starts at the time c2s first connects. The rows the table has already are read from the front, by id, as a job next to the slot, in the same way `--reprocess` reads a feed again. Changes made meanwhile are never overwritten by older rows. Starting with a new state file replaces a slot that was left behind.
+- **Position.** It is a position in the server's log, confirmed to the server before each request, so a crash between applying a batch and confirming it only means the batch is read once more.
+- **Connection.** The usual keys, including TLS files. They are read again after a failure.
 
 ## Several feeds with the same shape
 

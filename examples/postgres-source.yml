@@ -1,0 +1,21 @@
+# A Postgres table that keeps one JSON document in each row, followed through
+# logical decoding. The server needs wal_level = logical.
+# Run: SOURCE_URL=postgres://user:pass@localhost/app c2s postgres-source.yml
+state: c2s-state.sqlite
+
+sinks:
+  - {id: local, type: sqlite, path: out.sqlite}
+
+feeds:
+  - id: records
+    type: postgres
+    table: public.documents      # id text primary key, doc jsonb
+    url_env: SOURCE_URL
+    selector: '{"kind": "order"}'
+    fields:
+      - {name: id, expr: "doc->>'_id'", type: text}
+      - {name: customer, expr: "doc->>'customer'", type: text}
+      - {name: total, expr: "doc->>'total'", type: real}
+
+views:
+  - {name: orders, from: records, key: [id]}

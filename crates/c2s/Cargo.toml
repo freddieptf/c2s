@@ -13,6 +13,7 @@ c2s-core = { path = "../c2s-core" }
 c2s-engine = { path = "../c2s-engine" }
 c2s-source = { path = "../c2s-source" }
 c2s-source-mongo = { path = "../c2s-source-mongo" }
+c2s-source-postgres = { path = "../c2s-source-postgres" }
 c2s-sink-sqlite = { path = "../c2s-sink-sqlite" }
 c2s-sink-duckdb = { path = "../c2s-sink-duckdb", optional = true }
 c2s-sink-postgres = { path = "../c2s-sink-postgres" }

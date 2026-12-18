@@ -6,12 +6,14 @@ use c2s_core::{Batch, Status};
 use c2s_engine::config::{Feed, FeedKind};
 use c2s_source::CouchSource;
 use c2s_source_mongo::MongoSource;
+use c2s_source_postgres::{PostgresSource, Table};
 use tokio::sync::mpsc::Receiver;
 use tokio::task::JoinHandle;
 
 pub enum Reader {
     Couch(CouchSource),
     Mongo(MongoSource),
+    Postgres(PostgresSource),
 }
 
 type Batches = (Receiver<Batch>, JoinHandle<()>);
@@ -32,6 +34,22 @@ impl Reader {
                 .await
                 .map(|source| Reader::Mongo(source.limit(feed.batch_size)))
                 .map_err(|e| fail(&e)),
+            FeedKind::Postgres {
+                table,
+                id_column,
+                doc_column,
+            } => {
+                let table = Table {
+                    name: table.clone(),
+                    id_column: id_column.clone(),
+                    doc_column: doc_column.clone(),
+                    slot: format!("c2s_{}", feed.id.to_ascii_lowercase()),
+                };
+                PostgresSource::connect(&feed.connection, table, &feed.selector)
+                    .await
+                    .map(|source| Reader::Postgres(source.limit(feed.batch_size)))
+                    .map_err(|e| fail(&e))
+            }
         }
     }
 
@@ -45,6 +63,11 @@ impl Reader {
                 .await
                 .map(Some)
                 .map_err(|e| e.to_string()),
+            Reader::Postgres(source) => source
+                .first_position()
+                .await
+                .map(Some)
+                .map_err(|e| e.to_string()),
         }
     }
 
@@ -52,6 +75,7 @@ impl Reader {
         match self {
             Reader::Couch(source) => Reader::Couch(source.report(status, feed)),
             Reader::Mongo(source) => Reader::Mongo(source.report(status, feed)),
+            Reader::Postgres(source) => Reader::Postgres(source.report(status, feed)),
         }
     }
 
@@ -60,6 +84,7 @@ impl Reader {
         match self {
             Reader::Couch(source) => source.spawn(since, ahead),
             Reader::Mongo(source) => source.spawn(since, ahead),
+            Reader::Postgres(source) => source.spawn(since, ahead),
         }
     }
 
@@ -68,6 +93,7 @@ impl Reader {
         match self {
             Reader::Couch(source) => source.spawn_to_end(since, ahead),
             Reader::Mongo(source) => source.spawn_to_end(since, ahead),
+            Reader::Postgres(source) => source.spawn_to_end(since, ahead),
         }
     }
 }

@@ -1,0 +1,13 @@
+[package]
+name = "c2s-source-postgres"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+c2s-core = { path = "../c2s-core" }
+c2s-sink-postgres = { path = "../c2s-sink-postgres" }
+c2s-source = { path = "../c2s-source" }
+log = { workspace = true }
+serde_json = { workspace = true }
+tokio = { workspace = true }
+tokio-postgres = { workspace = true }

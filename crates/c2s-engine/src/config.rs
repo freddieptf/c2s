@@ -35,6 +35,13 @@ pub enum FeedKind {
         database: String,
         collection: String,
     },
+    /// A Postgres table with a `jsonb` document in each row, followed through
+    /// logical decoding.
+    Postgres {
+        table: String,
+        id_column: String,
+        doc_column: String,
+    },
 }
 
 /// One stream of changes from a document store. It may carry several types of
@@ -396,6 +403,9 @@ struct RawFeed {
     r#type: Option<String>,
     database: Option<String>,
     collection: Option<String>,
+    table: Option<String>,
+    id_column: Option<String>,
+    doc_column: Option<String>,
     url_env: Option<String>,
     url_file: Option<String>,
     user_env: Option<String>,
@@ -655,25 +665,52 @@ fn batch_size(feed: &str, given: Option<u32>) -> Result<u32, String> {
 /// What the feed reads from.
 fn kind_of(f: &RawFeed) -> Result<FeedKind, String> {
     let id = &f.id;
+    let kind = f.r#type.as_deref().unwrap_or("couchdb");
+    let given = |what: &str, own: bool| match own {
+        true => Ok(()),
+        false => Err(format!("feed {id}: `{what}` is not for a {kind} feed")),
+    };
     let named = |name: &Option<String>, what: &str| {
         name.clone()
             .filter(|n| !n.is_empty())
-            .ok_or_else(|| format!("feed {id}: a mongodb feed needs `{what}`"))
+            .ok_or_else(|| format!("feed {id}: a {kind} feed needs `{what}`"))
     };
-    match f.r#type.as_deref().unwrap_or("couchdb") {
-        "couchdb" if f.database.is_some() || f.collection.is_some() => Err(format!(
-            "feed {id}: `database` and `collection` are for mongodb feeds, a couchdb address names its database"
-        )),
-        "couchdb" => Ok(FeedKind::Couch),
-        "mongodb" if f.client_cert_file.is_some() || f.client_key_file.is_some() => Err(format!(
-            "feed {id}: for mongodb, put `tlsCertificateKeyFile` in the address instead of `client_cert_file` and `client_key_file`"
-        )),
-        "mongodb" => Ok(FeedKind::Mongo {
-            database: named(&f.database, "database")?,
-            collection: named(&f.collection, "collection")?,
-        }),
+    let no_tls_identity = f.client_cert_file.is_none() && f.client_key_file.is_none();
+    let mongo_keys = f.database.is_none() && f.collection.is_none();
+    let table_keys = f.table.is_none() && f.id_column.is_none() && f.doc_column.is_none();
+    match kind {
+        "couchdb" => {
+            given("database` and `collection", mongo_keys)?;
+            given("table`, `id_column` and `doc_column", table_keys)?;
+            Ok(FeedKind::Couch)
+        }
+        "mongodb" => {
+            given("table`, `id_column` and `doc_column", table_keys)?;
+            if !no_tls_identity {
+                return Err(format!(
+                    "feed {id}: for mongodb, put `tlsCertificateKeyFile` in the address instead of `client_cert_file` and `client_key_file`"
+                ));
+            }
+            Ok(FeedKind::Mongo {
+                database: named(&f.database, "database")?,
+                collection: named(&f.collection, "collection")?,
+            })
+        }
+        "postgres" => {
+            given("database` and `collection", mongo_keys)?;
+            let column = |name: &Option<String>, what: &str, default: &str| match name {
+                None => Ok(default.to_string()),
+                Some(n) if !n.is_empty() => Ok(n.clone()),
+                Some(_) => Err(format!("feed {id}: `{what}` is empty")),
+            };
+            Ok(FeedKind::Postgres {
+                table: named(&f.table, "table")?,
+                id_column: column(&f.id_column, "id_column", "id")?,
+                doc_column: column(&f.doc_column, "doc_column", "doc")?,
+            })
+        }
         other => Err(format!(
-            "feed {id}: unknown type {other:?}, expected couchdb or mongodb"
+            "feed {id}: unknown type {other:?}, expected couchdb, mongodb or postgres"
         )),
     }
 }
@@ -682,7 +719,7 @@ fn kind_of(f: &RawFeed) -> Result<FeedKind, String> {
 fn selector_for(kind: &FeedKind, id: &str, selector: &str) -> Result<String, String> {
     match kind {
         FeedKind::Couch => with_deletions(selector).map_err(|e| format!("feed {id}: {e}")),
-        FeedKind::Mongo { .. } => {
+        FeedKind::Mongo { .. } | FeedKind::Postgres { .. } => {
             let filter: serde_json::Value = serde_json::from_str(selector)
                 .map_err(|e| format!("feed {id}: selector is not valid JSON: {e}"))?;
             match filter.is_object() {
