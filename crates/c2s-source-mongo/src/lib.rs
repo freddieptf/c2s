@@ -497,7 +497,12 @@ fn change(
                 .as_ref()
                 .and_then(|key| key.get("_id"))
                 .ok_or_else(|| Error::Data("a deletion has no document key".into()))?;
-            kinds.check(id).map_err(Error::Data)?;
+            // The stream sends every deletion, whatever the selector says. One
+            // of another kind than the stored ids cannot be a document that was
+            // stored, so it is left out, not refused.
+            if !kinds.agrees(id) {
+                return Ok(None);
+            }
             let id = convert::id_text(id);
             Ok(Some(DocChange {
                 doc: serde_json::json!({ "_id": id, "_deleted": true }),

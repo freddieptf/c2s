@@ -340,3 +340,39 @@ async fn the_kind_of_the_stored_ids_is_known_when_a_reader_is_made() {
     assert!(error.to_string().contains("more than one kind"), "{error}");
     f.done().await;
 }
+
+/// The stream sends every deletion. One of a document the selector never
+/// wanted, with an id of another kind, is not the feed's business and must not
+/// stop it, on every restart.
+#[tokio::test]
+async fn the_deletion_of_a_document_that_was_never_wanted_is_left_out() {
+    let Some(f) = Fixture::new(r#"{"type": "order"}"#, 100).await else {
+        return;
+    };
+    let connection = connection().unwrap();
+    f.docs
+        .insert_many([
+            doc! { "type": "order", "n": 1 },
+            doc! { "_id": "other-1", "type": "other" },
+        ])
+        .await
+        .unwrap();
+    let source = MongoSource::connect(
+        &connection,
+        f.database.name(),
+        "docs",
+        r#"{"type": "order"}"#,
+    )
+    .await
+    .unwrap();
+    let start = source.first_position().await.unwrap();
+    f.docs.delete_one(doc! { "_id": "other-1" }).await.unwrap();
+    let batch = source.changes(&start).await.unwrap();
+    assert!(batch.changes.is_empty());
+    // And it carries on: a deletion of a wanted document arrives.
+    f.docs.delete_one(doc! { "type": "order" }).await.unwrap();
+    let batch = source.changes(&batch.seq).await.unwrap();
+    assert_eq!(batch.changes.len(), 1);
+    assert!(batch.changes[0].deleted);
+    f.done().await;
+}

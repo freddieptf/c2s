@@ -79,6 +79,15 @@ pub fn id_types(id: &Bson) -> Option<Vec<&'static str>> {
 pub struct IdKinds(std::sync::Mutex<Option<&'static str>>);
 
 impl IdKinds {
+    /// Whether `id` can be one that was stored: true if it is of the kind
+    /// learned, or none is known yet. It learns nothing.
+    pub fn agrees(&self, id: &Bson) -> bool {
+        self.0
+            .lock()
+            .unwrap()
+            .is_none_or(|kind| kind == id_kind(id))
+    }
+
     pub fn check(&self, id: &Bson) -> Result<(), String> {
         let kind = id_kind(id);
         let mut first = self.0.lock().unwrap();
