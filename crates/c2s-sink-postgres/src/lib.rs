@@ -11,6 +11,7 @@
 //! rotated password is picked up.
 
 use std::str::FromStr;
+use std::time::Duration;
 
 use async_trait::async_trait;
 use c2s_core::{
@@ -108,11 +109,19 @@ async fn run_setup(client: &Client, sql: &str) -> Result<(), SinkError> {
     Ok(())
 }
 
+/// How long to wait for a connection, unless the address says otherwise.
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+
 /// Connects, and keeps the connection going in the background. The address,
 /// the credentials and the certificates are read again every time, so that
 /// rotated ones are used. Other crates that talk to Postgres use this too.
 pub async fn open(connection: &Connection) -> Result<Client, SinkError> {
-    let config = settings(connection)?;
+    let mut config = settings(connection)?;
+    // A host that drops packets would otherwise be waited for forever, with
+    // the sink's lock held. An address can set its own `connect_timeout`.
+    if config.get_connect_timeout().is_none() {
+        config.connect_timeout(CONNECT_TIMEOUT);
+    }
     let tls = tls_connector(&connection.tls)?;
     let (client, connection) = config.connect(tls).await.map_err(backend)?;
     tokio::spawn(async move {
