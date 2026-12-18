@@ -97,6 +97,17 @@ fn tls_connector(tls: &TlsFiles) -> Result<MakeTlsConnector, SinkError> {
     Ok(MakeTlsConnector::new(connector))
 }
 
+/// Runs setup statements that begin and commit a transaction themselves. If
+/// one fails the transaction is left open and aborted, and every later
+/// statement on the connection would fail with it, so it is rolled back.
+async fn run_setup(client: &Client, sql: &str) -> Result<(), SinkError> {
+    if let Err(error) = client.batch_execute(sql).await {
+        let _ = client.batch_execute("ROLLBACK").await;
+        return Err(backend(error));
+    }
+    Ok(())
+}
+
 /// Connects, and keeps the connection going in the background. The address,
 /// the credentials and the certificates are read again every time, so that
 /// rotated ones are used. Other crates that talk to Postgres use this too.
@@ -131,11 +142,7 @@ impl PostgresSink {
             schema = quote_ident(schema),
             positions = sink.positions(),
         );
-        sink.client()
-            .await?
-            .batch_execute(&setup)
-            .await
-            .map_err(backend)?;
+        run_setup(&*sink.client().await?, &setup).await?;
         Ok(sink)
     }
 
@@ -244,7 +251,7 @@ impl Sink for PostgresSink {
             keys.join(", "),
         );
         let client = self.client().await?;
-        client.batch_execute(&create).await.map_err(backend)?;
+        run_setup(&client, &create).await?;
 
         let rows = client
             .query(
@@ -668,6 +675,32 @@ mod tests {
 
     async fn sink_other() -> Option<PostgresSink> {
         sink().await
+    }
+
+    /// A setup that fails halfway must not leave the connection in a
+    /// transaction that is aborted, or nothing works until a restart.
+    #[tokio::test]
+    async fn a_failed_prepare_leaves_the_connection_usable() {
+        let Some(sink) = sink().await else { return };
+        let view = view_of("setup_fails");
+        let table = sink.table(&view.name);
+        // Duplicates make the unique index fail, after the table was found.
+        let client = sink.client().await.unwrap();
+        client
+            .batch_execute(&format!(
+                "DROP TABLE IF EXISTS {table}; CREATE TABLE {table} (id text);
+                 INSERT INTO {table} VALUES ('a'), ('a')"
+            ))
+            .await
+            .unwrap();
+        drop(client);
+        assert!(sink.prepare(&view).await.is_err());
+        assert_eq!(sink.position(&view.name).await.unwrap(), 0);
+        let client = sink.client().await.unwrap();
+        client
+            .batch_execute(&format!("DROP TABLE {table}"))
+            .await
+            .unwrap();
     }
 
     /// Nothing about a password reaches an error, whatever goes wrong.
