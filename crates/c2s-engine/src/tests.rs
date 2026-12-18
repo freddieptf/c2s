@@ -9,7 +9,7 @@ use c2s_core::{Connection, Endpoint, SecretRef, TlsFiles};
 use serde_json::json;
 
 use super::*;
-use crate::config::SinkKind;
+use crate::config::{FeedKind, SinkKind};
 use Value::{Integer, Null, Real, Text};
 
 // ---- an in-memory sink, checked against the shared contract ----
@@ -1623,6 +1623,42 @@ async fn a_feed_never_read_has_nothing_to_read_again() {
     assert_eq!(h.engine.backfill("all").await.unwrap(), None);
 }
 
+/// A source that cannot give its history as changes starts at a position
+/// and has what it holds read from the front, as a job.
+#[tokio::test]
+async fn a_feed_can_begin_at_a_position_with_a_job_to_read_what_is_there() {
+    let h = Harness::with(Engine::open(types_config(":memory:", "")).await.unwrap()).await;
+    assert!(h.engine.begin("all", "{\"at\":5}").await.unwrap());
+    assert_eq!(
+        h.engine.seq("all").await.unwrap().as_deref(),
+        Some("{\"at\":5}")
+    );
+    assert_eq!(
+        h.engine.backfill("all").await.unwrap().as_deref(),
+        Some("0")
+    );
+    // The feed's own reader gets there first, and the job leaves that alone.
+    feed_batch(&h, 6, vec![typed_doc("d1", "item", "new")]).await;
+    backfill_batch(
+        &h,
+        3,
+        vec![
+            typed_doc("d1", "item", "old"),
+            typed_doc("d2", "item", "beta"),
+        ],
+    )
+    .await;
+    h.engine.finish_backfill("all").await.unwrap();
+    h.deliver().await;
+    let mut rows = h.a.rows("item_rows");
+    rows.sort_by_key(|r| format!("{:?}", r[0]));
+    assert_eq!(rows, vec![row(&["d1", "new"]), row(&["d2", "beta"])]);
+    // Once read, it carries on from where it was.
+    assert!(!h.engine.begin("all", "{\"at\":9}").await.unwrap());
+    assert!(h.engine.begin("nope", "x").await.is_err());
+    assert_eq!(h.engine.seq("all").await.unwrap().as_deref(), Some("6-s"));
+}
+
 #[test]
 fn feeds_need_fields_or_sources_and_source_names_are_unique() {
     let base = |feeds: &str| format!("feeds:\n{feeds}\nviews: []\n");
@@ -1863,6 +1899,62 @@ fn shared_feeds_are_checked() {
     // A field called `feed` clashes with the one every shared source gets.
     let text = yaml(":memory:", &[]).replace("\nsinks:", "\n  - {id: second, like: item}\nsinks:");
     let text = text.replace("name: id,", "name: feed,");
+    assert!(Config::parse(&text).is_err());
+}
+
+#[test]
+fn a_feed_can_read_from_mongodb() {
+    let mongo = |extra: &str| {
+        let text = yaml(":memory:", &[ITEMS]).replace(
+            "    selector: '{\"selector\": {\"type\": \"item\"}}'",
+            &format!("    type: mongodb\n    selector: '{{\"type\": \"item\"}}'{extra}"),
+        );
+        Config::parse(&text)
+    };
+    let both = "\n    database: shop\n    collection: orders";
+    let feed = mongo(both).unwrap().feeds.remove(0);
+    assert_eq!(
+        feed.kind,
+        FeedKind::Mongo {
+            database: "shop".into(),
+            collection: "orders".into()
+        }
+    );
+    // The filter is kept as written. A couchdb selector gets its deletions added.
+    assert_eq!(feed.selector, r#"{"type": "item"}"#);
+    assert!(mongo("").is_err());
+    assert!(mongo("\n    database: shop").is_err());
+    assert!(mongo(&format!(
+        "{both}\n    client_cert_file: c.pem\n    client_key_file: k.pem"
+    ))
+    .is_err());
+    // The selector is a filter, so a list is not one.
+    let list = yaml(":memory:", &[ITEMS]).replace(
+        "    selector: '{\"selector\": {\"type\": \"item\"}}'",
+        &format!("    type: mongodb{both}\n    selector: '[1]'"),
+    );
+    assert!(Config::parse(&list).is_err());
+}
+
+#[test]
+fn couchdb_feeds_take_no_database_and_types_are_checked() {
+    let text = yaml(":memory:", &[ITEMS]);
+    let plain = Config::parse(&text).unwrap();
+    assert_eq!(plain.feeds[0].kind, FeedKind::Couch);
+    let with = |extra: &str| {
+        Config::parse(&text.replace("  - id: item\n", &format!("  - id: item\n    {extra}\n")))
+    };
+    assert!(with("database: shop").is_err());
+    assert!(with("type: couchdb").is_ok());
+    assert!(with("type: redis").is_err());
+}
+
+#[test]
+fn a_feed_that_is_like_another_has_the_same_type() {
+    let text = yaml(":memory:", &[ITEMS]).replace(
+        "\nsinks:",
+        "\n  - {id: second, like: item, type: mongodb, database: d, collection: c}\nsinks:",
+    );
     assert!(Config::parse(&text).is_err());
 }
 

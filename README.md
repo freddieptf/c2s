@@ -1,11 +1,18 @@
 # c2s
 
-Keeps SQL tables up to date from a CouchDB `_changes` feed, incrementally.
+Keeps SQL tables up to date from a document database's changes, incrementally.
 
 ```
-CouchDB _changes ─▶ source ─▶ engine ─▶ outbox ─▶ sinks
-                              (one SQLite transaction per batch)
+changes ─▶ source ─▶ engine ─▶ outbox ─▶ sinks
+                     (one SQLite transaction per batch)
 ```
+
+## Supported sources
+
+| Source | `type` | Follows | Notes |
+|---|---|---|---|
+| CouchDB | `couchdb` (the default) | The `_changes` feed | Anything that speaks the same protocol works too. |
+| MongoDB | `mongodb` | A change stream on one collection | Needs a replica set or a sharded cluster. What the collection holds already is read from the front, as a job. See [MongoDB feeds](docs/config.md#mongodb-feeds). |
 
 ## Supported sinks
 
@@ -37,11 +44,11 @@ The address of a server, and the credentials for it, are never written in the co
 
 | Key | Meaning |
 |---|---|
-| `url_env`, `url_file` | The address, such as `https://couch.example/db` or `postgres://host/db`. It may include the user and password, as `https://user:pass@couch.example/db`. Required for a Postgres sink. For a feed the default is `url_env: CONN_STR`. |
+| `url_env`, `url_file` | The address, such as `https://couch.example/db`, `mongodb://host/?replicaSet=rs0` or `postgres://host/db`. It may include the user and password, as `https://user:pass@couch.example/db`. Required for a Postgres sink. For a feed the default is `url_env: CONN_STR`. |
 | `user_env`, `user_file` | The user, when it is not in the address. |
 | `password_env`, `password_file` | The password, when it is not in the address. |
 | `ca_file` | A PEM file of certificates to trust besides the system's, for a server with a private certificate authority. |
-| `client_cert_file`, `client_key_file` | A PEM certificate and its private key, for a server that asks the client for one. Give both. |
+| `client_cert_file`, `client_key_file` | A PEM certificate and its private key, for a server that asks the client for one. Give both. Not for MongoDB: put `tlsCertificateKeyFile` in the address. |
 
 - **Rotation.** The address, credentials and certificates are read again each time a connection is opened, which for CouchDB is after every failed request and for Postgres is when the connection is lost. Change the file, and the next retry uses it. An environment variable cannot change while the process runs, so use files if you need this.
 - A `like` feed takes its own connection keys.
@@ -77,7 +84,7 @@ The pages carry counts and times, never addresses, passwords or documents. They 
 
 ## Config
 
-Copy an example from [`examples/`](examples) to `stream.yml` (ignored by git) and edit it. [`full.yml`](examples/full.yml) shows every kind of key. The others are short and each shows one thing: [`minimal.yml`](examples/minimal.yml), [`aggregates.yml`](examples/aggregates.yml), [`join.yml`](examples/join.yml), [`two-databases.yml`](examples/two-databases.yml), [`postgres-and-duckdb.yml`](examples/postgres-and-duckdb.yml) and [`secure-connections.yml`](examples/secure-connections.yml) and [`monitoring.yml`](examples/monitoring.yml). [`docs/config.md`](docs/config.md) describes every key, joins and aggregates, and which changes can be made once state exists.
+Copy an example from [`examples/`](examples) to `stream.yml` (ignored by git) and edit it. [`full.yml`](examples/full.yml) shows every kind of key. The others are short and each shows one thing: [`minimal.yml`](examples/minimal.yml), [`aggregates.yml`](examples/aggregates.yml), [`join.yml`](examples/join.yml), [`two-databases.yml`](examples/two-databases.yml), [`postgres-and-duckdb.yml`](examples/postgres-and-duckdb.yml), [`secure-connections.yml`](examples/secure-connections.yml), [`monitoring.yml`](examples/monitoring.yml), [`mongodb.yml`](examples/mongodb.yml). [`docs/config.md`](docs/config.md) describes every key, joins and aggregates, and which changes can be made once state exists.
 
 ## Limits
 

@@ -1,0 +1,13 @@
+[package]
+name = "c2s-source-mongo"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+c2s-core = { path = "../c2s-core" }
+c2s-source = { path = "../c2s-source" }
+futures = { workspace = true }
+log = { workspace = true }
+mongodb = "3.11"
+serde_json = { workspace = true }
+tokio = { workspace = true }

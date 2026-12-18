@@ -25,15 +25,29 @@ pub struct Http {
     pub limits: c2s_core::Limits,
 }
 
-/// One stream of changes from CouchDB. It may carry several types of
+/// What a feed reads from.
+#[derive(Clone, Debug, PartialEq)]
+pub enum FeedKind {
+    /// The `_changes` feed of a CouchDB database. The address names the database.
+    Couch,
+    /// A change stream and the documents of a MongoDB collection.
+    Mongo {
+        database: String,
+        collection: String,
+    },
+}
+
+/// One stream of changes from a document store. It may carry several types of
 /// documents, each kept in its own source.
 #[derive(Clone, Debug)]
 pub struct Feed {
     pub id: String,
-    /// Where the CouchDB address and credentials come from.
+    pub kind: FeedKind,
+    /// Where the address and credentials come from.
     pub connection: Connection,
-    /// How many changes to ask CouchDB for at a time. Default 1000.
+    /// How many changes to ask for at a time. Default 1000.
     pub batch_size: u32,
+    /// For CouchDB, the body of a `_selector` filter. For MongoDB, a query filter.
     pub selector: String,
     /// The ids of its sources.
     pub sources: Vec<String>,
@@ -378,6 +392,10 @@ fn default_state() -> String {
 #[serde(deny_unknown_fields)]
 struct RawFeed {
     id: String,
+    /// `couchdb` (the default) or `mongodb`.
+    r#type: Option<String>,
+    database: Option<String>,
+    collection: Option<String>,
     url_env: Option<String>,
     url_file: Option<String>,
     user_env: Option<String>,
@@ -634,6 +652,47 @@ fn batch_size(feed: &str, given: Option<u32>) -> Result<u32, String> {
     }
 }
 
+/// What the feed reads from.
+fn kind_of(f: &RawFeed) -> Result<FeedKind, String> {
+    let id = &f.id;
+    let named = |name: &Option<String>, what: &str| {
+        name.clone()
+            .filter(|n| !n.is_empty())
+            .ok_or_else(|| format!("feed {id}: a mongodb feed needs `{what}`"))
+    };
+    match f.r#type.as_deref().unwrap_or("couchdb") {
+        "couchdb" if f.database.is_some() || f.collection.is_some() => Err(format!(
+            "feed {id}: `database` and `collection` are for mongodb feeds, a couchdb address names its database"
+        )),
+        "couchdb" => Ok(FeedKind::Couch),
+        "mongodb" if f.client_cert_file.is_some() || f.client_key_file.is_some() => Err(format!(
+            "feed {id}: for mongodb, put `tlsCertificateKeyFile` in the address instead of `client_cert_file` and `client_key_file`"
+        )),
+        "mongodb" => Ok(FeedKind::Mongo {
+            database: named(&f.database, "database")?,
+            collection: named(&f.collection, "collection")?,
+        }),
+        other => Err(format!(
+            "feed {id}: unknown type {other:?}, expected couchdb or mongodb"
+        )),
+    }
+}
+
+/// The selector as the feed reads it.
+fn selector_for(kind: &FeedKind, id: &str, selector: &str) -> Result<String, String> {
+    match kind {
+        FeedKind::Couch => with_deletions(selector).map_err(|e| format!("feed {id}: {e}")),
+        FeedKind::Mongo { .. } => {
+            let filter: serde_json::Value = serde_json::from_str(selector)
+                .map_err(|e| format!("feed {id}: selector is not valid JSON: {e}"))?;
+            match filter.is_object() {
+                true => Ok(selector.to_string()),
+                false => Err(format!("feed {id}: selector must be a JSON object")),
+            }
+        }
+    }
+}
+
 fn feeds_and_sources(raw: Vec<RawFeed>) -> Result<(Vec<Feed>, Vec<Source>), String> {
     let (likes, own): (Vec<_>, Vec<_>) = raw.into_iter().partition(|f| f.like.is_some());
     let mut feeds = Vec::new();
@@ -642,8 +701,10 @@ fn feeds_and_sources(raw: Vec<RawFeed>) -> Result<(Vec<Feed>, Vec<Source>), Stri
     for f in own {
         let selector = f
             .selector
+            .clone()
             .ok_or_else(|| format!("feed {}: `selector` is required", f.id))?;
-        let selector = with_deletions(&selector).map_err(|e| format!("feed {}: {e}", f.id))?;
+        let kind = kind_of(&f)?;
+        let selector = selector_for(&kind, &f.id, &selector)?;
         let mut ids = Vec::new();
         match (f.fields, f.sources) {
             (Some(fields), None) => {
@@ -679,6 +740,7 @@ fn feeds_and_sources(raw: Vec<RawFeed>) -> Result<(Vec<Feed>, Vec<Source>), Stri
         feeds.push(Feed {
             batch_size: batch_size(&f.id, f.batch_size)?,
             id: f.id,
+            kind,
             connection,
             selector,
             sources: ids,
@@ -686,23 +748,37 @@ fn feeds_and_sources(raw: Vec<RawFeed>) -> Result<(Vec<Feed>, Vec<Source>), Stri
     }
 
     for f in likes {
-        let target = f.like.expect("partitioned on it");
+        let target = f.like.clone().expect("partitioned on it");
         if f.selector.is_some() || f.fields.is_some() || f.sources.is_some() {
             return Err(format!(
                 "feed {}: a feed that is `like` another has no `selector`, `fields` or `sources` of its own",
                 f.id
             ));
         }
-        let (selector, ids, inherited) = feeds
+        let (selector, ids, inherited, target_kind) = feeds
             .iter()
             .find(|x| x.id == target)
-            .map(|x| (x.selector.clone(), x.sources.clone(), x.batch_size))
+            .map(|x| {
+                (
+                    x.selector.clone(),
+                    x.sources.clone(),
+                    x.batch_size,
+                    x.kind.clone(),
+                )
+            })
             .ok_or_else(|| {
                 format!(
                     "feed {}: `like` names {target}, which is not a feed with its own definition",
                     f.id
                 )
             })?;
+        let kind = kind_of(&f)?;
+        if std::mem::discriminant(&kind) != std::mem::discriminant(&target_kind) {
+            return Err(format!(
+                "feed {}: a feed that is `like` {target} has to be of the same type",
+                f.id
+            ));
+        }
         for source in sources.iter_mut().filter(|s| ids.contains(&s.id)) {
             source.feeds.push(f.id.clone());
         }
@@ -715,6 +791,7 @@ fn feeds_and_sources(raw: Vec<RawFeed>) -> Result<(Vec<Feed>, Vec<Source>), Stri
             .map_err(|e| format!("feed {}: {e}", f.id))?;
         feeds.push(Feed {
             id: f.id,
+            kind,
             connection,
             batch_size,
             selector,

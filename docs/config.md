@@ -8,7 +8,7 @@ The examples are in [`examples/`](../examples). Copy one to `stream.yml` (ignore
 |---|---|
 | `state` | Path of the engine's own SQLite file. Default `c2s-state.sqlite`. |
 | `sinks` | Output sinks. |
-| `feeds` | What to read from CouchDB. |
+| `feeds` | What to read, from CouchDB or MongoDB. |
 | `views` | Tables to maintain. |
 | `http` | Optional. Where to serve health checks and metrics, as `127.0.0.1:9090` or as the keys below. Without it, no port is opened. |
 
@@ -30,17 +30,19 @@ The examples are in [`examples/`](../examples). Copy one to `stream.yml` (ignore
 | `schema` | `postgres` only. Default `public`. |
 | connection keys | `postgres` only, and required there. See [Connections](../README.md#connections). |
 
-**`feeds[]`** — one stream of changes from one CouchDB database
+**`feeds[]`** — one stream of changes from one CouchDB database or one MongoDB collection
 
 | Key | Meaning |
 |---|---|
 | `id` | Feed name. Its position in the stream is stored under this name. |
-| `selector` | JSON body of the `_changes` request, `{"selector": {...}}`. c2s adds `{"_deleted": true}` as an alternative, because a deleted document keeps no fields for a selector to match. |
+| `type` | `couchdb` (the default) or `mongodb`. |
+| `database`, `collection` | `mongodb` only, and required there. A CouchDB address names its database. |
+| `selector` | CouchDB: JSON body of the `_changes` request, `{"selector": {...}}`. c2s adds `{"_deleted": true}` as an alternative, because a deleted document keeps no fields for a selector to match. MongoDB: a query filter, such as `{"kind": "order"}`. Use `{}` for every document. |
 | connection keys | Where the CouchDB address and credentials come from. See [Connections](../README.md#connections). The address is read from `CONN_STR` when none is given. |
 | `batch_size` | Changes asked of CouchDB at a time, 1 to 50000. Default 1000. Larger batches mean fewer round trips and more memory. A `like` feed takes its original's value unless it sets its own. |
 | `sources[]` | The types of documents the feed carries. |
 | `fields[]` | Shorthand for a single source named like the feed, with no `where`. Give `fields` or `sources`, not both. |
-| `like` | Name of another feed. See *Several feeds with the same shape*. |
+| `like` | Name of another feed of the same `type`. See *Several feeds with the same shape*. |
 
 **`feeds[].sources[]`** — one type of document, kept as one row each
 
@@ -61,6 +63,28 @@ One feed with many sources makes one request stream to CouchDB, however many typ
 | `type` | `text`, `integer`, `real`, `boolean` or `timestamp`. |
 
 Timestamps are read as `YYYY-MM-DD`, with an optional time (`HH:MM[:SS[.fff]]`, after a space or `T`) and an optional trailing `Z`. Other zone offsets are refused. Sinks store them as `YYYY-MM-DD HH:MM:SS[.fff]`.
+
+## MongoDB feeds
+
+```yaml
+feeds:
+  - id: shop
+    type: mongodb
+    database: shop
+    collection: orders
+    url_env: MONGO_URL        # mongodb://user:pass@host/?replicaSet=rs0
+    selector: '{"kind": "order"}'
+    fields:
+      - {name: id, expr: "doc->>'_id'", type: text}
+```
+
+- **Needs a replica set** (a single node is fine) **or a sharded cluster**, because it follows a change stream. A standalone server is refused with a message that says so.
+- **Documents.** `doc` is the document as JSON, with a few types made into what a view can read: an object id is its hex string, a date is an RFC 3339 string (`2024-05-06T07:08:09.123Z`), a decimal is its text, and 32 and 64-bit integers and doubles are numbers. `_id` is kept as text in the row, however it is stored.
+- **First run.** The stream starts at the time c2s first opens it. What the collection holds already is read from the front, by `_id`, as a job next to the stream, in the same way `--reprocess` reads a feed again. Changes made meanwhile are never overwritten by older documents. The collection should use one type of `_id`, since reading it in order uses `$gt`, which compares within a type.
+- **Position.** It is the stream's resume token, kept after every batch. A restart carries on from it. If c2s was down for longer than the oplog covers, the server refuses the token, and c2s stops with its error. Delete the state file and each sink's tables to start over.
+- **Deletions** arrive as deletions. A document that is updated so that it no longer matches the selector is not seen as changed, which is how a CouchDB selector behaves too. `--reprocess` removes such rows.
+- **Revisions.** MongoDB documents have none, so the cluster time of a change takes their place when a job and the stream meet.
+- **Connection.** Everything goes in the address (`tls=true`, `authSource`, `replicaSet`, `tlsCertificateKeyFile`). `user_*`, `password_*` and `ca_file` can be used as well. The address is read again after every failed request.
 
 ## Several feeds with the same shape
 

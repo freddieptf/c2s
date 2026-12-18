@@ -573,6 +573,26 @@ impl Engine {
         Ok(true)
     }
 
+    /// Starts a feed that was never read at `position`, and has what the
+    /// source holds already read from the front, in the background, next to
+    /// the reader that follows the feed. This is for sources that cannot give
+    /// their whole history as changes. Returns false for a feed that was
+    /// read before: it carries on from where it was.
+    pub async fn begin(&self, feed: &str, position: &str) -> Result<bool, EngineError> {
+        if self.config.feed(feed).is_none() {
+            return Err(EngineError::Data(format!("unknown feed {feed}")));
+        }
+        let _guard = self.lock.lock().await;
+        if self.meta(&format!("seq:{feed}")).await?.is_some() {
+            return Ok(false);
+        }
+        let tx = self.conn.transaction().await?;
+        put_meta(&tx, &format!("seq:{feed}"), position).await?;
+        start_backfill(&tx, feed).await?;
+        tx.commit().await?;
+        Ok(true)
+    }
+
     /// Where the job that reads a feed again is, or `None` when there is none.
     pub async fn backfill(&self, feed: &str) -> Result<Option<String>, EngineError> {
         let _guard = self.lock.lock().await;

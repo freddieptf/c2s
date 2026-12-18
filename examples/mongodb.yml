@@ -1,0 +1,33 @@
+# A MongoDB collection, followed through its change stream.
+# It needs a replica set. What the collection holds already is read from the
+# front on the first run, next to the stream.
+# Run: MONGO_URL='mongodb://user:pass@localhost/?replicaSet=rs0' c2s mongodb.yml
+state: c2s-state.sqlite
+
+sinks:
+  - {id: local, type: sqlite, path: out.sqlite}
+
+feeds:
+  - id: shop
+    type: mongodb
+    database: shop
+    collection: orders
+    url_env: MONGO_URL
+    selector: '{"kind": "order"}'
+    fields:
+      - {name: id, expr: "doc->>'_id'", type: text}
+      - {name: customer, expr: "doc->>'customer'", type: text}
+      - {name: status, expr: "doc->>'status'", type: text}
+      - {name: total, expr: "doc->>'total'", type: real}
+      - {name: placed, expr: "doc->>'placed'", type: timestamp}
+
+views:
+  - {name: orders, from: shop, key: [id]}
+
+  - name: orders_by_status
+    from: shop
+    group_by:
+      - {name: status, expr: status}
+    aggregates:
+      - {name: orders, count: id}
+      - {name: revenue, sum: total}
