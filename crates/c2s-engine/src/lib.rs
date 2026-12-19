@@ -85,6 +85,9 @@ pub struct Engine {
 /// How many purged documents are removed in one go.
 const PURGE_PAGE: usize = 500;
 
+/// How long a snapshot may take before the log says so.
+const LONG_SNAPSHOT: std::time::Duration = std::time::Duration::from_secs(60);
+
 fn sqlite_type(ty: ColumnType) -> &'static str {
     match ty {
         ColumnType::Text | ColumnType::Timestamp => "TEXT",
@@ -1129,8 +1132,20 @@ impl Engine {
         if batch == 0 {
             return Ok(0);
         }
-        let mut after = 0;
+        let (mut after, started, mut warned) = (0, std::time::Instant::now(), false);
         loop {
+            // The read transaction keeps the write-ahead log from being reset
+            // for as long as it lasts, so the log grows with what is written
+            // meanwhile.
+            if !warned && started.elapsed() > LONG_SNAPSHOT {
+                warned = true;
+                log::warn!(
+                    "sink {sink_id}: a snapshot of {} has run for {:?}, and the state's \
+                     write-ahead log grows until it is done; is the sink slow?",
+                    view.name,
+                    started.elapsed()
+                );
+            }
             let (rows, last) = rows_after(conn, view, schema, after, self.max_rows).await?;
             if rows.is_empty() {
                 break;
