@@ -82,6 +82,9 @@ pub struct Engine {
     status: Arc<Status>,
 }
 
+/// How many purged documents are removed in one go.
+const PURGE_PAGE: usize = 500;
+
 fn sqlite_type(ty: ColumnType) -> &'static str {
     match ty {
         ColumnType::Text | ColumnType::Timestamp => "TEXT",
@@ -629,25 +632,34 @@ impl Engine {
             .backfill(feed)
             .await?
             .ok_or_else(|| EngineError::Data(format!("feed {feed} has no backfill")))?;
-        let purged = self.unseen(feed).await?;
         // They are applied as deletions of documents of any revision. A
         // change the feed's own reader made to one of them in the meantime
-        // is newer than that, and is kept.
-        for ids in purged.chunks(500) {
-            let changes = ids
-                .iter()
-                .map(|id| DocChange {
-                    id: id.clone(),
-                    rev: "0-purged".into(),
-                    deleted: true,
-                    doc: serde_json::json!({"_id": id, "_deleted": true}),
-                })
-                .collect();
-            let batch = Batch {
-                seq: position.clone(),
-                changes,
-            };
-            self.apply(feed, &batch, Pass::Backfill).await?;
+        // is newer than that, and is kept. They are read a page at a time, so
+        // that a big purge is never all in memory, and each page is applied
+        // before the next is read. A purged id counts as seen from then on.
+        let mut purged = 0;
+        for source in self.config.sources_of(feed) {
+            let mut after: Option<String> = None;
+            loop {
+                let ids = self.unseen(feed, source, after.as_deref()).await?;
+                let Some(last) = ids.last() else { break };
+                after = Some(last.clone());
+                purged += ids.len();
+                let changes = ids
+                    .iter()
+                    .map(|id| DocChange {
+                        id: id.clone(),
+                        rev: "0-purged".into(),
+                        deleted: true,
+                        doc: serde_json::json!({"_id": id, "_deleted": true}),
+                    })
+                    .collect();
+                let batch = Batch {
+                    seq: position.clone(),
+                    changes,
+                };
+                self.apply(feed, &batch, Pass::Backfill).await?;
+            }
         }
         let _guard = self.lock.lock().await;
         let tx = self.conn.transaction().await?;
@@ -659,34 +671,41 @@ impl Engine {
         tx.execute("DELETE FROM live WHERE feed = ?1", params![feed])
             .await?;
         tx.commit().await?;
-        Ok(purged.len())
+        Ok(purged)
     }
 
-    /// The ids of the stored rows of a feed that no change was read for
-    /// while its job ran.
-    async fn unseen(&self, feed: &str) -> Result<Vec<String>, EngineError> {
+    /// The next page of the ids of the stored rows of a source that no change
+    /// was read for while the feed's job ran, in order, after the id given.
+    async fn unseen(
+        &self,
+        feed: &str,
+        source: &Source,
+        after: Option<&str>,
+    ) -> Result<Vec<String>, EngineError> {
         let _guard = self.lock.lock().await;
-        let mut ids = std::collections::BTreeSet::new();
-        for source in self.config.sources_of(feed) {
-            let mine = match source.shared() {
-                true => format!("feed = '{feed}' AND "),
-                false => String::new(),
-            };
-            let mut rows = self
-                .conn
-                .query(
-                    &format!(
-                        "SELECT _id FROM {} WHERE {mine}_id NOT IN (SELECT id FROM live WHERE feed = ?1)",
-                        feed_table(&source.id)
-                    ),
-                    params![feed],
-                )
-                .await?;
-            while let Some(row) = rows.next().await? {
-                ids.insert(row.get::<String>(0)?);
-            }
+        let mine = match source.shared() {
+            true => format!("feed = '{feed}' AND "),
+            false => String::new(),
+        };
+        let from = match after {
+            Some(_) => "_id > ?2 AND ",
+            None => "",
+        };
+        let sql = format!(
+            "SELECT _id FROM {t} WHERE {mine}{from}NOT EXISTS (
+                 SELECT 1 FROM live WHERE feed = ?1 AND id = {t}._id)
+             ORDER BY _id LIMIT {PURGE_PAGE}",
+            t = feed_table(&source.id)
+        );
+        let mut rows = match after {
+            Some(after) => self.conn.query(&sql, params![feed, after]).await?,
+            None => self.conn.query(&sql, params![feed]).await?,
+        };
+        let mut ids = Vec::new();
+        while let Some(row) = rows.next().await? {
+            ids.push(row.get::<String>(0)?);
         }
-        Ok(ids.into_iter().collect())
+        Ok(ids)
     }
 
     /// The two sources of a join view.

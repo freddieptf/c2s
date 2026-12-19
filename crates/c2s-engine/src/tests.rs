@@ -3325,6 +3325,36 @@ async fn an_extreme_that_is_read_again_keeps_to_its_filter() {
     assert!(row(&h).is_empty());
 }
 
+#[tokio::test]
+async fn a_purge_bigger_than_a_page_removes_exactly_what_was_not_read_again() {
+    let mut h = Harness::new(&[ITEMS]).await;
+    let ids: Vec<&'static str> = (0..1200).map(|i| leak(format!("doc-{i:04}"))).collect();
+    for chunk in ids.chunks(400) {
+        let ops: Vec<Op> = chunk.iter().map(|id| Put(id, ALPHA, JAN)).collect();
+        h.run(&ops).await;
+    }
+    assert_eq!(h.a.rows("items").len(), 1200);
+    assert!(h.engine.reprocess("item").await.unwrap());
+    // The job reads the first 100 again, and the feed has no more.
+    let again: Vec<Op> = ids[..100].iter().map(|id| Put(id, ALPHA, JAN)).collect();
+    let changes = h.changes(&again);
+    let batch = Batch {
+        seq: "again".into(),
+        changes,
+    };
+    h.engine.apply_backfill("item", &batch).await.unwrap();
+    let purged = h.engine.finish_backfill("item").await.unwrap();
+    assert_eq!(purged, 1100);
+    h.deliver().await;
+    let rows = h.a.rows("items");
+    assert_eq!(rows.len(), 100);
+    assert!(rows.iter().all(|r| match &r[0] {
+        Text(id) => id.as_str() < "doc-0100",
+        _ => false,
+    }));
+    assert!(h.engine.backfill("item").await.unwrap().is_none());
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn many_metrics_at_once_all_answer() {
     let state = temp_state("metrics-many");
@@ -3426,6 +3456,53 @@ async fn a_row_added_and_removed_while_a_snapshot_is_read_does_not_stay() {
     assert_eq!(truth.len(), 12, "the brief row is gone from the view");
     assert_eq!(sorted(h.b.rows("items")), truth);
     clean(&state);
+}
+
+#[tokio::test]
+async fn a_purge_counts_each_document_once_when_two_sources_hold_it() {
+    let yaml = r#"
+state: ":memory:"
+feeds:
+  - id: main
+    selector: '{"selector": {}}'
+    sources:
+      - id: first
+        where: doc->>'type' = 'item'
+        fields:
+          - {name: id, expr: "doc->>'_id'", type: text}
+      - id: second
+        where: doc->>'type' = 'item'
+        fields:
+          - {name: id, expr: "doc->>'_id'", type: text}
+sinks:
+  - {id: a, type: sqlite, path: a.db}
+views:
+  - {name: one, from: first, key: [id], sinks: [a]}
+  - {name: two, from: second, key: [id], sinks: [a]}
+"#;
+    let engine = Engine::open(Config::parse(yaml).unwrap()).await.unwrap();
+    let changes: Vec<DocChange> = (0..10)
+        .map(|i| DocChange {
+            id: format!("d{i}"),
+            rev: "1-x".into(),
+            deleted: false,
+            doc: json!({"_id": format!("d{i}"), "type": "item"}),
+        })
+        .collect();
+    engine
+        .apply_batch(
+            "main",
+            &Batch {
+                seq: "1".into(),
+                changes,
+            },
+        )
+        .await
+        .unwrap();
+    assert!(engine.reprocess("main").await.unwrap());
+    assert_eq!(engine.finish_backfill("main").await.unwrap(), 10);
+    assert!(engine.view_rows("one").await.unwrap().is_empty());
+    assert!(engine.view_rows("two").await.unwrap().is_empty());
 }
 
 #[tokio::test]
