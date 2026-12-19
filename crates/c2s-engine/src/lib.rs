@@ -1381,17 +1381,20 @@ pub struct Owed {
 fn decode_row(text: &str) -> Result<Vec<Value>, EngineError> {
     let bad = || EngineError::Data(format!("bad row {text}"));
     let json: serde_json::Value = serde_json::from_str(text).map_err(|_| bad())?;
-    json.as_array()
-        .ok_or_else(bad)?
-        .iter()
+    // Taken apart, so that a string moves into its value and is not copied.
+    let serde_json::Value::Array(items) = json else {
+        return Err(bad());
+    };
+    items
+        .into_iter()
         .map(|v| match v {
             serde_json::Value::Null => Ok(Value::Null),
-            serde_json::Value::Bool(b) => Ok(Value::Boolean(*b)),
+            serde_json::Value::Bool(b) => Ok(Value::Boolean(b)),
             serde_json::Value::Number(n) => Ok(n
                 .as_i64()
                 .map(Value::Integer)
                 .unwrap_or_else(|| Value::Real(n.as_f64().unwrap_or(f64::NAN)))),
-            serde_json::Value::String(s) => Ok(Value::Text(s.clone())),
+            serde_json::Value::String(s) => Ok(Value::Text(s)),
             _ => Err(bad()),
         })
         .collect()
