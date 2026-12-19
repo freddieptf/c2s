@@ -11,12 +11,11 @@
 use std::fmt;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
-use std::time::Instant;
 
 use c2s_core::{Batch, Connection, DocChange, Secret, Status};
-use c2s_source::Timing;
+use c2s_source::{follow, read_to_end, Poll, Timing};
 use futures::TryStreamExt;
-use log::{error, warn};
+use log::warn;
 use mongodb::bson::{doc, Bson, Document, Timestamp};
 use mongodb::change_stream::event::{ChangeStreamEvent, OperationType, ResumeToken};
 use mongodb::options::{ClientOptions, FullDocumentType, Tls, TlsOptions};
@@ -376,7 +375,35 @@ impl MongoSource {
         self.answered();
         Ok(Batch { seq, changes })
     }
+}
 
+impl Poll for MongoSource {
+    type Error = Error;
+    const SCAN_FAILED: &'static str = "reading the collection failed";
+    const FOLLOW_FAILED: &'static str = "change stream failed";
+
+    fn timing(&self) -> &Timing {
+        &self.timing
+    }
+
+    async fn changes(&self, since: &str) -> Result<Batch, Error> {
+        MongoSource::changes(self, since).await
+    }
+
+    async fn scan(&self, since: &str) -> Result<Batch, Error> {
+        MongoSource::scan(self, since).await
+    }
+
+    fn failed(&self) {
+        MongoSource::failed(self)
+    }
+
+    async fn reload(&self) {
+        MongoSource::reload(self).await
+    }
+}
+
+impl MongoSource {
     /// Reads the collection from after `since` up to where it ends now, in
     /// the background, up to `ahead` batches before the consumer takes them.
     /// The channel closes at the end. Failed requests are retried forever.
@@ -385,68 +412,14 @@ impl MongoSource {
         since: String,
         ahead: usize,
     ) -> (mpsc::Receiver<Batch>, JoinHandle<()>) {
-        let (sender, receiver) = mpsc::channel(ahead.max(1));
-        let task = tokio::spawn(async move {
-            let mut since = since;
-            let mut backoff = self.timing.retry_initial;
-            loop {
-                match self.scan(&since).await {
-                    Ok(batch) if batch.changes.is_empty() => return,
-                    Ok(batch) => {
-                        backoff = self.timing.retry_initial;
-                        since = batch.seq.clone();
-                        if sender.send(batch).await.is_err() {
-                            return;
-                        }
-                    }
-                    Err(err) => {
-                        self.failed();
-                        warn!("reading the collection failed, retrying in {backoff:?}: {err}");
-                        tokio::time::sleep(backoff).await;
-                        backoff = (backoff * 2).min(self.timing.retry_max);
-                        self.reload().await;
-                    }
-                }
-            }
-        });
-        (receiver, task)
+        read_to_end(self, since, ahead)
     }
 
     /// Follows the change stream in the background, up to `ahead` batches
     /// before the consumer takes them, starting after `since`. Failed requests
     /// are retried forever. The task ends when the receiver is dropped.
     pub fn spawn(self, since: String, ahead: usize) -> (mpsc::Receiver<Batch>, JoinHandle<()>) {
-        let (sender, receiver) = mpsc::channel(ahead.max(1));
-        let task = tokio::spawn(async move {
-            let mut since = since;
-            let mut backoff = self.timing.retry_initial;
-            while !sender.is_closed() {
-                let started = Instant::now();
-                match self.changes(&since).await {
-                    Ok(batch) => {
-                        backoff = self.timing.retry_initial;
-                        since = batch.seq.clone();
-                        if batch.changes.is_empty() {
-                            let spent = started.elapsed();
-                            if spent < self.timing.idle_gap {
-                                tokio::time::sleep(self.timing.idle_gap - spent).await;
-                            }
-                        } else if sender.send(batch).await.is_err() {
-                            return;
-                        }
-                    }
-                    Err(err) => {
-                        self.failed();
-                        warn!("change stream failed, retrying in {backoff:?}: {err}");
-                        tokio::time::sleep(backoff).await;
-                        self.reload().await;
-                        backoff = (backoff * 2).min(self.timing.retry_max);
-                    }
-                }
-            }
-            error!("change reader stopped: nobody is listening");
-        });
-        (receiver, task)
+        follow(self, since, ahead)
     }
 }
 

@@ -15,11 +15,10 @@ use std::collections::HashMap;
 use std::fmt;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::Instant;
 
 use c2s_core::{quote_ident, Batch, Connection, DocChange, Status};
-use c2s_source::Timing;
-use log::{error, warn};
+use c2s_source::{follow, read_to_end, Poll, Timing};
+use log::warn;
 use serde_json::{Map, Value};
 use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
@@ -467,7 +466,42 @@ impl PostgresSource {
         self.answered();
         Ok(Batch { seq, changes })
     }
+}
 
+impl Poll for PostgresSource {
+    type Error = Error;
+    const SCAN_FAILED: &'static str = "reading the table failed";
+    const FOLLOW_FAILED: &'static str = "reading changes failed";
+
+    fn timing(&self) -> &Timing {
+        &self.timing
+    }
+
+    async fn changes(&self, since: &str) -> Result<Batch, Error> {
+        PostgresSource::changes(self, since).await
+    }
+
+    async fn scan(&self, since: &str) -> Result<Batch, Error> {
+        PostgresSource::scan(self, since).await
+    }
+
+    fn failed(&self) {
+        PostgresSource::failed(self)
+    }
+
+    async fn reload(&self) {
+        PostgresSource::reload(self).await
+    }
+
+    async fn idle(&self, since: &str, sent: &str) {
+        let position = lsn::parse(since).unwrap_or(0);
+        self.confirmer
+            .idle(position, lsn::parse(sent).unwrap_or(0))
+            .await;
+    }
+}
+
+impl PostgresSource {
     /// Reads the table from after `since` up to where it ends now, in the
     /// background. The channel closes at the end. Failures are retried forever.
     pub fn spawn_to_end(
@@ -475,74 +509,13 @@ impl PostgresSource {
         since: String,
         ahead: usize,
     ) -> (mpsc::Receiver<Batch>, JoinHandle<()>) {
-        let (sender, receiver) = mpsc::channel(ahead.max(1));
-        let task = tokio::spawn(async move {
-            let mut since = since;
-            let mut backoff = self.timing.retry_initial;
-            loop {
-                match self.scan(&since).await {
-                    Ok(batch) if batch.changes.is_empty() => return,
-                    Ok(batch) => {
-                        backoff = self.timing.retry_initial;
-                        since = batch.seq.clone();
-                        if sender.send(batch).await.is_err() {
-                            return;
-                        }
-                    }
-                    Err(err) => {
-                        self.failed();
-                        warn!("reading the table failed, retrying in {backoff:?}: {err}");
-                        tokio::time::sleep(backoff).await;
-                        backoff = (backoff * 2).min(self.timing.retry_max);
-                        self.reload().await;
-                    }
-                }
-            }
-        });
-        (receiver, task)
+        read_to_end(self, since, ahead)
     }
 
     /// Follows the table's changes in the background, starting after `since`.
     /// With nothing new it asks again after the idle gap.
     pub fn spawn(self, since: String, ahead: usize) -> (mpsc::Receiver<Batch>, JoinHandle<()>) {
-        let (sender, receiver) = mpsc::channel(ahead.max(1));
-        let task = tokio::spawn(async move {
-            let mut since = since;
-            // The last position given out in a batch with changes.
-            let mut sent = 0;
-            let mut backoff = self.timing.retry_initial;
-            while !sender.is_closed() {
-                let started = Instant::now();
-                match self.changes(&since).await {
-                    Ok(batch) => {
-                        backoff = self.timing.retry_initial;
-                        since = batch.seq.clone();
-                        if batch.changes.is_empty() {
-                            let position = lsn::parse(&since).unwrap_or(0);
-                            self.confirmer.idle(position, sent).await;
-                            let spent = started.elapsed();
-                            if spent < self.timing.idle_gap {
-                                tokio::time::sleep(self.timing.idle_gap - spent).await;
-                            }
-                        } else {
-                            sent = lsn::parse(&batch.seq).unwrap_or(sent);
-                            if sender.send(batch).await.is_err() {
-                                return;
-                            }
-                        }
-                    }
-                    Err(err) => {
-                        self.failed();
-                        warn!("reading changes failed, retrying in {backoff:?}: {err}");
-                        tokio::time::sleep(backoff).await;
-                        self.reload().await;
-                        backoff = (backoff * 2).min(self.timing.retry_max);
-                    }
-                }
-            }
-            error!("change reader stopped: nobody is listening");
-        });
-        (receiver, task)
+        follow(self, since, ahead)
     }
 }
 

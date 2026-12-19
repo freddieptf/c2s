@@ -2,16 +2,19 @@
 
 use std::fmt;
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use c2s_core::{Batch, Connection, DocChange, Resolved, Status, TlsFiles};
-use log::{error, warn};
+use log::warn;
 use percent_encoding::percent_decode_str;
 use reqwest::{Client, Url};
 use serde::Deserialize;
 use serde_json::Value;
 use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
+
+mod drive;
+pub use drive::{follow, read_to_end, Poll};
 
 #[derive(Debug)]
 pub enum SourceError {
@@ -287,79 +290,52 @@ impl CouchSource {
         self.answered(pending);
         Ok(batch)
     }
+}
 
+impl Poll for CouchSource {
+    type Error = SourceError;
+    const SCAN_FAILED: &'static str = "changes request failed";
+    const FOLLOW_FAILED: &'static str = "changes request failed";
+
+    fn timing(&self) -> &Timing {
+        &self.timing
+    }
+
+    async fn changes(&self, since: &str) -> Result<Batch, SourceError> {
+        CouchSource::changes(self, since).await
+    }
+
+    async fn scan(&self, since: &str) -> Result<Batch, SourceError> {
+        self.fetch(since, Duration::ZERO).await
+    }
+
+    fn failed(&self) {
+        CouchSource::failed(self)
+    }
+
+    async fn reload(&self) {
+        CouchSource::reload(self)
+    }
+}
+
+impl CouchSource {
     /// Reads the changes after `since` up to where the feed ends now, in the
     /// background, up to `ahead` batches before the consumer takes them. The
-    /// channel closes at the end, and changes made later are left to
-    /// whoever follows the feed. Failed requests are retried forever.
+    /// channel closes at the end, and changes made later are left to whoever
+    /// follows the feed. Failed requests are retried forever.
     pub fn spawn_to_end(
         self,
         since: String,
         ahead: usize,
     ) -> (mpsc::Receiver<Batch>, JoinHandle<()>) {
-        let (sender, receiver) = mpsc::channel(ahead.max(1));
-        let task = tokio::spawn(async move {
-            let mut since = since;
-            let mut backoff = self.timing.retry_initial;
-            loop {
-                match self.fetch(&since, Duration::ZERO).await {
-                    Ok(batch) if batch.changes.is_empty() => return,
-                    Ok(batch) => {
-                        backoff = self.timing.retry_initial;
-                        since = batch.seq.clone();
-                        if sender.send(batch).await.is_err() {
-                            return;
-                        }
-                    }
-                    Err(err) => {
-                        self.failed();
-                        warn!("changes request failed, retrying in {backoff:?}: {err}");
-                        tokio::time::sleep(backoff).await;
-                        backoff = (backoff * 2).min(self.timing.retry_max);
-                        self.reload();
-                    }
-                }
-            }
-        });
-        (receiver, task)
+        read_to_end(self, since, ahead)
     }
 
     /// Reads changes in the background, up to `ahead` batches before the
     /// consumer takes them, starting after `since`. Failed requests are retried
     /// forever. The task ends when the receiver is dropped.
     pub fn spawn(self, since: String, ahead: usize) -> (mpsc::Receiver<Batch>, JoinHandle<()>) {
-        let (sender, receiver) = mpsc::channel(ahead.max(1));
-        let task = tokio::spawn(async move {
-            let mut since = since;
-            let mut backoff = self.timing.retry_initial;
-            while !sender.is_closed() {
-                let started = Instant::now();
-                match self.changes(&since).await {
-                    Ok(batch) => {
-                        backoff = self.timing.retry_initial;
-                        since = batch.seq.clone();
-                        if batch.changes.is_empty() {
-                            // A server that ignores the timeout must not be hammered.
-                            let spent = started.elapsed();
-                            if spent < self.timing.idle_gap {
-                                tokio::time::sleep(self.timing.idle_gap - spent).await;
-                            }
-                        } else if sender.send(batch).await.is_err() {
-                            return;
-                        }
-                    }
-                    Err(err) => {
-                        self.failed();
-                        warn!("changes request failed, retrying in {backoff:?}: {err}");
-                        tokio::time::sleep(backoff).await;
-                        self.reload();
-                        backoff = (backoff * 2).min(self.timing.retry_max);
-                    }
-                }
-            }
-            error!("changes reader stopped: nobody is listening");
-        });
-        (receiver, task)
+        follow(self, since, ahead)
     }
 }
 
