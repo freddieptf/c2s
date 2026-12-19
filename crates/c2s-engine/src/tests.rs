@@ -1641,7 +1641,9 @@ async fn views_stored_with_their_source_fields_are_still_accepted() {
     let current = engine.meta(key).await.unwrap().unwrap();
     let mut legacy: serde_json::Value = serde_json::from_str(&current).unwrap();
     legacy["feed"] = json!("{\"fields\":[]}");
-    engine.set_meta(key, &legacy.to_string()).await.unwrap();
+    put_meta(&engine.conn, key, &legacy.to_string())
+        .await
+        .unwrap();
     drop(engine);
 
     let engine = Engine::open(types_config(&state, "")).await.unwrap();

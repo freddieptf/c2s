@@ -202,17 +202,6 @@ impl Engine {
         meta_on(&self.conn, key).await
     }
 
-    async fn set_meta(&self, key: &str, value: &str) -> Result<(), EngineError> {
-        self.conn
-            .execute(
-                "INSERT INTO meta (key, value) VALUES (?1, ?2)
-                 ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value",
-                params![key, value],
-            )
-            .await?;
-        Ok(())
-    }
-
     /// Puts the columns of each copy view in the order its table was built
     /// with, and any new ones after them, which is where a sink adds them.
     async fn keep_column_order(&mut self) -> Result<(), EngineError> {
@@ -234,10 +223,7 @@ impl Engine {
     /// longer matches what is stored.
     async fn set_up(&self) -> Result<(), EngineError> {
         let _guard = self.lock.lock().await;
-        let mut current: u64 = self
-            .meta("batch")
-            .await?
-            .map_or(0, |b| b.parse().unwrap_or(0));
+        let mut current = batch_on(&self.conn).await?;
 
         for source in &self.config.sources {
             let key = format!("def:feed:{}", source.id);
@@ -268,7 +254,7 @@ impl Engine {
                 Some(stored) => {
                     // Older state also holds the source's fields in the definition.
                     if stored != definition {
-                        self.set_meta(&key, &definition).await?;
+                        put_meta(&self.conn, &key, &definition).await?;
                     }
                 }
                 None => {
@@ -294,11 +280,7 @@ impl Engine {
                         params![view.name.clone(), current as i64],
                     )
                     .await?;
-                    tx.execute(
-                        "INSERT INTO meta (key, value) VALUES (?1, ?2)",
-                        params![key, definition],
-                    )
-                    .await?;
+                    put_meta(&tx, &key, &definition).await?;
                     tx.commit().await?;
                 }
             }
@@ -783,10 +765,7 @@ impl Engine {
             return Err(EngineError::Data(format!("unknown feed {feed_id}")));
         }
         let guard = self.lock.lock().await;
-        let current: u64 = self
-            .meta("batch")
-            .await?
-            .map_or(0, |b| b.parse().unwrap_or(0));
+        let current = batch_on(&self.conn).await?;
         let job = format!("backfill:{feed_id}");
         let backfilling = self.meta(&job).await?.is_some();
         if pass == Pass::Backfill && !backfilling {
@@ -797,7 +776,7 @@ impl Engine {
             Pass::Backfill => job,
         };
         if batch.changes.is_empty() {
-            self.set_meta(&position, &batch.seq).await?;
+            put_meta(&self.conn, &position, &batch.seq).await?;
             return Ok(current);
         }
         let number = current + 1;
@@ -819,7 +798,7 @@ impl Engine {
         for change in &batch.changes {
             insert
                 .execute(params![
-                    change.id.clone(),
+                    change.id.as_str(),
                     change.deleted as i64,
                     change.doc.to_string(),
                     revision_number(&change.rev)
@@ -921,13 +900,7 @@ impl Engine {
             }
 
             // Most batches have nothing for most sources.
-            let mut count = tx.query("SELECT COUNT(*) FROM _changes", ()).await?;
-            let changed = count
-                .next()
-                .await?
-                .map_or(0, |r| r.get::<i64>(0).unwrap_or(0));
-            drop(count);
-            if changed > 0 {
+            if count(&tx, "SELECT COUNT(*) FROM _changes").await? > 0 {
                 for statement in [
                     format!("DELETE FROM {table} WHERE _id IN (SELECT _id FROM _docs){mine}"),
                     format!("INSERT INTO {table} (_id, {columns}) SELECT _id, {columns} FROM _new"),
@@ -952,17 +925,8 @@ impl Engine {
             }
         }
         tx.execute("DROP TABLE _docs", ()).await?;
-        for (key, value) in [
-            (position, batch.seq.clone()),
-            ("batch".to_string(), number.to_string()),
-        ] {
-            tx.execute(
-                "INSERT INTO meta (key, value) VALUES (?1, ?2)
-                 ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value",
-                params![key, value],
-            )
-            .await?;
-        }
+        put_meta(&tx, &position, &batch.seq).await?;
+        put_meta(&tx, "batch", &number.to_string()).await?;
         tx.commit().await?;
         drop(guard);
         self.notify.send_replace(number);
@@ -1251,9 +1215,9 @@ impl Engine {
             let (_, queued) = outbox_after(conn, &view.name, 0).await?;
             metrics.views.push((view.name.clone(), rows));
             metrics.outbox.push((view.name.clone(), queued));
+            let pruned = pruned_on(conn, &view.name).await?;
             for sink in &view.sinks {
                 let acked = acked_on(conn, sink, &view.name).await?;
-                let pruned = pruned_on(conn, &view.name).await?;
                 let (batches, changes) = outbox_after(conn, &view.name, acked).await?;
                 // Changes it needs were dropped, so it gets the whole view.
                 let rows = if acked < pruned { rows } else { changes };
@@ -1271,11 +1235,7 @@ impl Engine {
     /// How many rows wait in the outbox, for diagnosis and tests.
     pub async fn outbox_len(&self) -> Result<u64, EngineError> {
         let _guard = self.lock.lock().await;
-        let mut rows = self.conn.query("SELECT COUNT(*) FROM outbox", ()).await?;
-        Ok(rows
-            .next()
-            .await?
-            .map_or(0, |r| r.get::<i64>(0).unwrap_or(0) as u64))
+        Ok(count(&self.conn, "SELECT COUNT(*) FROM outbox").await? as u64)
     }
 
     /// Delivers to a sink in the background, whenever a batch is applied.
