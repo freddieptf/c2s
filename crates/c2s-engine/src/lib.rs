@@ -21,6 +21,7 @@ use c2s_core::{
     ViewSchema,
 };
 use config::{Config, Source, View, ViewKind};
+use libsql::params::IntoParams;
 use libsql::{params, Builder, Connection};
 use log::info;
 use tokio::sync::{watch, Mutex};
@@ -198,14 +199,7 @@ impl Engine {
     }
 
     async fn meta(&self, key: &str) -> Result<Option<String>, EngineError> {
-        let mut rows = self
-            .conn
-            .query("SELECT value FROM meta WHERE key = ?1", params![key])
-            .await?;
-        match rows.next().await? {
-            Some(row) => Ok(Some(row.get(0)?)),
-            None => Ok(None),
-        }
+        meta_on(&self.conn, key).await
     }
 
     async fn set_meta(&self, key: &str, value: &str) -> Result<(), EngineError> {
@@ -767,10 +761,7 @@ impl Engine {
     /// The number of the latest batch applied.
     pub async fn batch(&self) -> Result<u64, EngineError> {
         let _guard = self.lock.lock().await;
-        Ok(self
-            .meta("batch")
-            .await?
-            .map_or(0, |b| b.parse().unwrap_or(0)))
+        batch_on(&self.conn).await
     }
 
     /// Applies one batch of changes from a feed to the stored rows and every
@@ -999,22 +990,9 @@ impl Engine {
         view: &View,
         schema: &ViewSchema,
     ) -> Result<Vec<Vec<Value>>, EngineError> {
-        let mut rows = self
-            .conn
-            .query(
-                &format!(
-                    "SELECT json_array({}) FROM {}",
-                    row_json(&schema.columns),
-                    view_table(&view.name)
-                ),
-                (),
-            )
-            .await?;
-        let mut out = Vec::new();
-        while let Some(row) = rows.next().await? {
-            out.push(decode_row(&row.get::<String>(0)?)?);
-        }
-        Ok(out)
+        Ok(rows_after(&self.conn, view, schema, 0, i64::MAX as usize)
+            .await?
+            .0)
     }
 
     // ---- delivery to sinks ----
@@ -1068,14 +1046,7 @@ impl Engine {
 
     async fn pruned(&self, view: &str) -> Result<u64, EngineError> {
         let _guard = self.lock.lock().await;
-        let mut rows = self
-            .conn
-            .query("SELECT upto FROM pruned WHERE view = ?1", params![view])
-            .await?;
-        Ok(match rows.next().await? {
-            Some(row) => row.get::<i64>(0)? as u64,
-            None => 0,
-        })
+        pruned_on(&self.conn, view).await
     }
 
     /// Sends a sink the whole view, a chunk of `max_rows` rows at a time, and
@@ -1099,17 +1070,9 @@ impl Engine {
         view: &View,
         schema: &ViewSchema,
     ) -> Result<u64, EngineError> {
-        let batch = match self.reading().await? {
-            Some(conn) => {
-                let tx = conn.transaction().await?;
-                self.send_snapshot(&tx, sink_id, sink, view, schema).await?
-            }
-            None => {
-                let _guard = self.lock.lock().await;
-                self.send_snapshot(&self.conn, sink_id, sink, view, schema)
-                    .await?
-            }
-        };
+        let batch = self
+            .read(async |conn| self.send_snapshot(conn, sink_id, sink, view, schema).await)
+            .await?;
         if batch > 0 {
             // The position is recorded last, so a snapshot that was cut short
             // is sent again from the start.
@@ -1126,9 +1089,7 @@ impl Engine {
         view: &View,
         schema: &ViewSchema,
     ) -> Result<u64, EngineError> {
-        let batch = meta_on(conn, "batch")
-            .await?
-            .map_or(0, |b| b.parse().unwrap_or(0));
+        let batch = batch_on(conn).await?;
         if batch == 0 {
             return Ok(0);
         }
@@ -1158,7 +1119,6 @@ impl Engine {
         Ok(batch)
     }
 
-    /// The oldest batch of a view's outbox after `position`, as changes.
     /// The outbox of a view after `position`, as one set of changes. Takes
     /// whole batches in order until about `max_rows` rows are collected, and
     /// returns the number of the last one. A row that one batch adds and a
@@ -1226,18 +1186,7 @@ impl Engine {
             .await?;
         let mut lowest = u64::MAX;
         for sink in &self.view(view)?.sinks {
-            let mut rows = self
-                .conn
-                .query(
-                    "SELECT batch FROM acks WHERE sink = ?1 AND view = ?2",
-                    params![sink.clone(), view],
-                )
-                .await?;
-            let acked = match rows.next().await? {
-                Some(row) => row.get::<i64>(0)? as u64,
-                None => 0,
-            };
-            lowest = lowest.min(acked);
+            lowest = lowest.min(acked_on(&self.conn, sink, view).await?);
         }
         if lowest == u64::MAX {
             return Ok(());
@@ -1264,35 +1213,31 @@ impl Engine {
     /// state it is done on a connection of its own, in one read transaction
     /// that sees the state as of its start. The engine's lock is not taken.
     pub async fn metrics(&self) -> Result<Metrics, EngineError> {
-        match self.reading().await? {
-            Some(conn) => {
-                let tx = conn.transaction().await?;
-                self.measure(&tx).await
-            }
-            None => {
-                let _guard = self.lock.lock().await;
-                self.measure(&self.conn).await
-            }
-        }
+        self.read(async |conn| self.measure(conn).await).await
     }
 
-    /// A connection of its own for reading, or `None` for a state kept in
-    /// memory.
-    async fn reading(&self) -> Result<Option<Connection>, EngineError> {
+    /// Runs `f` on a view of the state that does not change meanwhile. With
+    /// a file for a state that is a read transaction on a connection of its
+    /// own, and the engine's lock is not taken. A state kept in memory has no
+    /// second connection, so `f` runs on the engine's own with the lock held.
+    async fn read<T>(
+        &self,
+        f: impl AsyncFnOnce(&Connection) -> Result<T, EngineError>,
+    ) -> Result<T, EngineError> {
         let Some(db) = &self.reads else {
-            return Ok(None);
+            let _guard = self.lock.lock().await;
+            return f(&self.conn).await;
         };
         let conn = db.connect()?;
         // Not every reader gets in at once while the file is checkpointed.
         conn.query("PRAGMA busy_timeout = 5000", ()).await?;
-        Ok(Some(conn))
+        let tx = conn.transaction().await?;
+        f(&tx).await
     }
 
     async fn measure(&self, conn: &Connection) -> Result<Metrics, EngineError> {
         let mut metrics = Metrics {
-            batch: meta_on(conn, "batch")
-                .await?
-                .map_or(0, |b| b.parse().unwrap_or(0)),
+            batch: batch_on(conn).await?,
             ..Metrics::default()
         };
         for source in &self.config.sources {
@@ -1549,27 +1494,42 @@ async fn meta_on(conn: &Connection, key: &str) -> Result<Option<String>, EngineE
     })
 }
 
-async fn acked_on(conn: &Connection, sink: &str, view: &str) -> Result<u64, EngineError> {
-    let mut rows = conn
-        .query(
-            "SELECT batch FROM acks WHERE sink = ?1 AND view = ?2",
-            params![sink, view],
-        )
-        .await?;
+/// The number of the latest batch applied.
+async fn batch_on(conn: &Connection) -> Result<u64, EngineError> {
+    Ok(meta_on(conn, "batch")
+        .await?
+        .map_or(0, |b| b.parse().unwrap_or(0)))
+}
+
+/// The number a query gives in its first row, or 0 if there is none.
+async fn first_u64(
+    conn: &Connection,
+    sql: &str,
+    params: impl IntoParams,
+) -> Result<u64, EngineError> {
+    let mut rows = conn.query(sql, params).await?;
     Ok(match rows.next().await? {
         Some(row) => row.get::<i64>(0)? as u64,
         None => 0,
     })
 }
 
+async fn acked_on(conn: &Connection, sink: &str, view: &str) -> Result<u64, EngineError> {
+    first_u64(
+        conn,
+        "SELECT batch FROM acks WHERE sink = ?1 AND view = ?2",
+        params![sink, view],
+    )
+    .await
+}
+
 async fn pruned_on(conn: &Connection, view: &str) -> Result<u64, EngineError> {
-    let mut rows = conn
-        .query("SELECT upto FROM pruned WHERE view = ?1", params![view])
-        .await?;
-    Ok(match rows.next().await? {
-        Some(row) => row.get::<i64>(0)? as u64,
-        None => 0,
-    })
+    first_u64(
+        conn,
+        "SELECT upto FROM pruned WHERE view = ?1",
+        params![view],
+    )
+    .await
 }
 
 /// The batches of a view's outbox after `batch`, and their rows.

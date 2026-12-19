@@ -160,7 +160,7 @@ const COALESCE_UP_TO: usize = 5_000;
 /// How many batches a reader may be ahead of the engine. Several waiting
 /// batches are put together, so a queue too short gives little to put
 /// together. It holds about [`COALESCE_UP_TO`] changes at most, which is what
-/// bounds the memory, and 2 to 16 batches.
+/// bounds the memory.
 fn ahead(batch_size: u32) -> usize {
     (COALESCE_UP_TO / batch_size.max(1) as usize).clamp(2, 16)
 }

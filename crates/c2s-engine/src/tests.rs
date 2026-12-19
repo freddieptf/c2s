@@ -1,5 +1,5 @@
 use std::collections::{BTreeMap, HashMap};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Mutex as StdMutex;
 
 use async_trait::async_trait;
@@ -3152,46 +3152,78 @@ async fn a_snapshot_is_sent_in_chunks_that_hold_every_row_once() {
     clean(&state);
 }
 
+/// What a [`Scripted`] sink does at a part of a snapshot, counted from 0.
+enum Action {
+    /// The sink is down: the part is refused.
+    Down,
+    /// The part is taken, and then these documents change in the engine.
+    Edit(Vec<DocChange>),
+}
+
+/// A sink that forwards to a [`MemorySink`] and does something at chosen
+/// parts of a snapshot.
+struct Scripted {
+    inner: Arc<MemorySink>,
+    engine: Arc<Engine>,
+    parts: AtomicUsize,
+    script: StdMutex<HashMap<usize, Action>>,
+}
+
+impl Scripted {
+    fn new(
+        inner: &Arc<MemorySink>,
+        engine: &Arc<Engine>,
+        script: impl IntoIterator<Item = (usize, Action)>,
+    ) -> Self {
+        Scripted {
+            inner: inner.clone(),
+            engine: engine.clone(),
+            parts: Default::default(),
+            script: StdMutex::new(script.into_iter().collect()),
+        }
+    }
+}
+
+#[async_trait]
+impl Sink for Scripted {
+    async fn prepare(&self, schema: &ViewSchema) -> Result<(), SinkError> {
+        self.inner.prepare(schema).await
+    }
+    async fn position(&self, view: &str) -> Result<u64, SinkError> {
+        self.inner.position(view).await
+    }
+    async fn apply(
+        &self,
+        schema: &ViewSchema,
+        batch: u64,
+        changes: &[Change],
+    ) -> Result<(), SinkError> {
+        self.inner.apply(schema, batch, changes).await
+    }
+    async fn apply_part(&self, schema: &ViewSchema, changes: &[Change]) -> Result<(), SinkError> {
+        let part = self.parts.fetch_add(1, Ordering::SeqCst);
+        let action = self.script.lock().unwrap().remove(&part);
+        if matches!(action, Some(Action::Down)) {
+            return Err(SinkError::Backend("down".into()));
+        }
+        self.inner.apply_part(schema, changes).await?;
+        if let Some(Action::Edit(changes)) = action {
+            let batch = Batch {
+                seq: format!("part-{part}"),
+                changes,
+            };
+            self.engine.apply_batch("item", &batch).await.unwrap();
+        }
+        Ok(())
+    }
+}
+
 #[tokio::test]
 async fn a_snapshot_that_failed_halfway_is_sent_again_from_the_start() {
     let state = temp_state("halfway");
     let h = harness_with_new_sink(&state, 10, 3).await;
     // The sink goes down after the first part.
-    struct DownAfterOne {
-        inner: Arc<MemorySink>,
-        parts: std::sync::atomic::AtomicUsize,
-    }
-    #[async_trait]
-    impl Sink for DownAfterOne {
-        async fn prepare(&self, schema: &ViewSchema) -> Result<(), SinkError> {
-            self.inner.prepare(schema).await
-        }
-        async fn position(&self, view: &str) -> Result<u64, SinkError> {
-            self.inner.position(view).await
-        }
-        async fn apply(
-            &self,
-            schema: &ViewSchema,
-            batch: u64,
-            changes: &[Change],
-        ) -> Result<(), SinkError> {
-            self.inner.apply(schema, batch, changes).await
-        }
-        async fn apply_part(
-            &self,
-            schema: &ViewSchema,
-            changes: &[Change],
-        ) -> Result<(), SinkError> {
-            if self.parts.fetch_add(1, Ordering::SeqCst) >= 1 {
-                return Err(SinkError::Backend("down".into()));
-            }
-            self.inner.apply_part(schema, changes).await
-        }
-    }
-    let flaky = DownAfterOne {
-        inner: h.b.clone(),
-        parts: Default::default(),
-    };
+    let flaky = Scripted::new(&h.b, &h.engine, [(1, Action::Down)]);
     assert!(h.engine.deliver("b", &flaky).await.is_err());
     // Some rows are there, and the position was not recorded.
     assert_eq!(h.b.rows("items").len(), 3);
@@ -3215,51 +3247,7 @@ async fn changes_made_while_a_snapshot_is_read_end_up_in_the_sink() {
         Put("id-005", BETA, FEB),
         Put("zzz-new", ALPHA, JAN),
     ]);
-    struct Interfering {
-        inner: Arc<MemorySink>,
-        engine: Arc<Engine>,
-        edits: StdMutex<Option<Vec<DocChange>>>,
-        parts: std::sync::atomic::AtomicUsize,
-    }
-    #[async_trait]
-    impl Sink for Interfering {
-        async fn prepare(&self, schema: &ViewSchema) -> Result<(), SinkError> {
-            self.inner.prepare(schema).await
-        }
-        async fn position(&self, view: &str) -> Result<u64, SinkError> {
-            self.inner.position(view).await
-        }
-        async fn apply(
-            &self,
-            schema: &ViewSchema,
-            batch: u64,
-            changes: &[Change],
-        ) -> Result<(), SinkError> {
-            self.inner.apply(schema, batch, changes).await
-        }
-        async fn apply_part(
-            &self,
-            schema: &ViewSchema,
-            changes: &[Change],
-        ) -> Result<(), SinkError> {
-            self.inner.apply_part(schema, changes).await?;
-            if self.parts.fetch_add(1, Ordering::SeqCst) == 1 {
-                let changes = self.edits.lock().unwrap().take().unwrap();
-                let batch = Batch {
-                    seq: "meanwhile".into(),
-                    changes,
-                };
-                self.engine.apply_batch("item", &batch).await.unwrap();
-            }
-            Ok(())
-        }
-    }
-    let sink = Interfering {
-        inner: h.b.clone(),
-        engine: h.engine.clone(),
-        edits: StdMutex::new(Some(edits)),
-        parts: Default::default(),
-    };
+    let sink = Scripted::new(&h.b, &h.engine, [(1, Action::Edit(edits))]);
     h.engine.deliver("b", &sink).await.unwrap();
     h.deliver().await;
     h.deliver().await;
@@ -3397,58 +3385,11 @@ async fn a_row_added_and_removed_while_a_snapshot_is_read_does_not_stay() {
     // The snapshot must not have the row, or the sink would keep it.
     let added = h.changes(&[Put("zzz-brief", ALPHA, JAN)]);
     let removed = h.changes(&[Delete("zzz-brief")]);
-    struct Interfering {
-        inner: Arc<MemorySink>,
-        engine: Arc<Engine>,
-        added: StdMutex<Option<Vec<DocChange>>>,
-        removed: StdMutex<Option<Vec<DocChange>>>,
-        parts: std::sync::atomic::AtomicUsize,
-    }
-    #[async_trait]
-    impl Sink for Interfering {
-        async fn prepare(&self, schema: &ViewSchema) -> Result<(), SinkError> {
-            self.inner.prepare(schema).await
-        }
-        async fn position(&self, view: &str) -> Result<u64, SinkError> {
-            self.inner.position(view).await
-        }
-        async fn apply(
-            &self,
-            schema: &ViewSchema,
-            batch: u64,
-            changes: &[Change],
-        ) -> Result<(), SinkError> {
-            self.inner.apply(schema, batch, changes).await
-        }
-        async fn apply_part(
-            &self,
-            schema: &ViewSchema,
-            changes: &[Change],
-        ) -> Result<(), SinkError> {
-            self.inner.apply_part(schema, changes).await?;
-            let seen = self.parts.fetch_add(1, Ordering::SeqCst);
-            let step = match seen {
-                0 => self.added.lock().unwrap().take().map(|c| ("added", c)),
-                1 => self.removed.lock().unwrap().take().map(|c| ("removed", c)),
-                _ => None,
-            };
-            if let Some((name, changes)) = step {
-                let batch = Batch {
-                    seq: name.into(),
-                    changes,
-                };
-                self.engine.apply_batch("item", &batch).await.unwrap();
-            }
-            Ok(())
-        }
-    }
-    let sink = Interfering {
-        inner: h.b.clone(),
-        engine: h.engine.clone(),
-        added: StdMutex::new(Some(added)),
-        removed: StdMutex::new(Some(removed)),
-        parts: Default::default(),
-    };
+    let sink = Scripted::new(
+        &h.b,
+        &h.engine,
+        [(0, Action::Edit(added)), (1, Action::Edit(removed))],
+    );
     h.engine.deliver("b", &sink).await.unwrap();
     h.deliver().await;
     h.deliver().await;

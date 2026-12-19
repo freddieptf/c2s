@@ -294,15 +294,14 @@ pub fn group_indexes(
     aggregates: &[Aggregate],
 ) -> Vec<String> {
     let exprs: Vec<String> = group_by.iter().map(|g| format!("({})", g.expr)).collect();
-    let mut made: Vec<(String, Option<&str>)> = Vec::new();
+    let mut made: std::collections::HashSet<(String, Option<&str>)> = Default::default();
     let mut sql = Vec::new();
     for aggregate in extremes(aggregates) {
         let expr = format!("({})", aggregate.function.expr());
         let filter = aggregate.filter.as_deref();
-        if made.iter().any(|(e, f)| *e == expr && *f == filter) {
+        if !made.insert((expr.clone(), filter)) {
             continue;
         }
-        made.push((expr.clone(), filter));
         let mut columns = exprs.clone();
         columns.push(expr);
         let filter = filter.map_or(String::new(), |f| format!(" WHERE ({f})"));
@@ -488,10 +487,10 @@ pub fn maintain(
         ));
     }
     // The extremes are read again here, between the statements before and after.
-    let before = std::mem::take(&mut sql);
-    let rereads: Vec<Step> = extremes(aggregates)
-        .map(|a| Step::Reread(read_extreme(&table, rows, group_by, a)))
-        .collect();
+    let mut steps: Vec<Step> = sql.drain(..).map(Step::Sql).collect();
+    steps.extend(
+        extremes(aggregates).map(|a| Step::Reread(read_extreme(&table, rows, group_by, a))),
+    );
     if !averages.is_empty() {
         sql.push(format!(
             "UPDATE {table} SET {} WHERE rowid IN ({touched})",
@@ -507,10 +506,6 @@ pub fn maintain(
     sql.push("DROP TABLE _delta".to_string());
     sql.extend(tracked(aggregates).map(|a| format!("DROP TABLE {}", changes_table(a))));
     sql.extend(extremes(aggregates).map(|a| format!("DROP TABLE {}", hits_table(a))));
-    before
-        .into_iter()
-        .map(Step::Sql)
-        .chain(rereads)
-        .chain(sql.into_iter().map(Step::Sql))
-        .collect()
+    steps.extend(sql.into_iter().map(Step::Sql));
+    steps
 }
