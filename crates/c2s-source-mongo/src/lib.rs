@@ -429,11 +429,12 @@ fn read(doc: Document, kinds: &convert::IdKinds) -> Result<DocChange, Error> {
         .get("_id")
         .ok_or_else(|| Error::Data("a document has no _id".into()))?;
     kinds.check(id).map_err(Error::Data)?;
+    let id = convert::id_text(id);
     Ok(DocChange {
-        id: convert::id_text(id),
+        id,
         rev: "0-read".into(),
         deleted: false,
-        doc: serde_json::Value::Object(convert::object(&doc)),
+        doc: serde_json::Value::Object(convert::into_object(doc)),
     })
 }
 

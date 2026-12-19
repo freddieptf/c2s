@@ -34,6 +34,21 @@ pub fn json(value: &Bson) -> Value {
     }
 }
 
+/// The same as [`json`] for a value that is not needed again, so that its
+/// strings and keys move into the result and are not copied.
+pub fn into_json(value: Bson) -> Value {
+    match value {
+        Bson::String(s) => Value::String(s),
+        Bson::Array(items) => Value::Array(items.into_iter().map(into_json).collect()),
+        Bson::Document(doc) => Value::Object(into_object(doc)),
+        other => json(&other),
+    }
+}
+
+pub fn into_object(doc: Document) -> Map<String, Value> {
+    doc.into_iter().map(|(k, v)| (k, into_json(v))).collect()
+}
+
 pub fn object(doc: &Document) -> Map<String, Value> {
     doc.iter().map(|(k, v)| (k.clone(), json(v))).collect()
 }
@@ -106,6 +121,15 @@ mod tests {
         let doc = doc! { "a": 1_i32, "b": 2_i64, "c": 1.5, "d": "x", "e": true, "f": Bson::Null, "g": [1, 2], "h": { "i": 3 } };
         let want = serde_json::json!({"a": 1, "b": 2, "c": 1.5, "d": "x", "e": true, "f": null, "g": [1, 2], "h": {"i": 3}});
         assert_eq!(Value::Object(object(&doc)), want);
+    }
+
+    #[test]
+    fn a_document_that_is_moved_gives_what_one_that_is_borrowed_does() {
+        let doc = doc! {
+            "s": "text", "n": 7_i32, "id": ObjectId::new(), "when": DateTime::now(),
+            "list": ["a", { "b": "c" }, 1.5], "inner": { "d": "e", "deep": { "f": [true] } },
+        };
+        assert_eq!(into_object(doc.clone()), object(&doc));
     }
 
     #[test]
