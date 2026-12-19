@@ -408,8 +408,8 @@ impl Engine {
     /// Makes sure the indexes views look rows up by exist. Rebuilding the
     /// table of a source drops its indexes.
     async fn ensure_indexes(&self) -> Result<(), EngineError> {
+        let mut statements = vec![];
         for view in &self.config.views {
-            let mut statements = vec![];
             if let Some(join) = &view.join {
                 let (left, right) = self.sides(view, join);
                 statements.extend(join::indexes(left, right, join));
@@ -419,12 +419,6 @@ impl Engine {
                 aggregates,
             } = &view.kind
             {
-                // The index of earlier versions, which the per-extreme ones
-                // replace. Each write of the source would pay for both.
-                let old = quote_ident(&format!("v_{}__groups", view.name));
-                self.conn
-                    .execute(&format!("DROP INDEX IF EXISTS {old}"), ())
-                    .await?;
                 if aggregate::extremes(aggregates).next().is_some() {
                     let rows = feed_table(&view.input.id);
                     statements.extend(aggregate::group_indexes(
@@ -432,9 +426,42 @@ impl Engine {
                     ));
                 }
             }
-            for statement in statements {
-                self.conn.execute(&statement, ()).await?;
+        }
+        for statement in &statements {
+            self.conn.execute(statement, ()).await?;
+        }
+        self.drop_unused_indexes(&statements).await
+    }
+
+    /// Drops the indexes that views once needed and none does now, such as
+    /// those of a view that was taken out of the config. Each write of the
+    /// source pays for an index. This includes the group index of earlier
+    /// versions. Only the kinds made here are looked at, and one is kept if a
+    /// statement makes it.
+    async fn drop_unused_indexes(&self, wanted: &[String]) -> Result<(), EngineError> {
+        let mut rows = self
+            .conn
+            .query(
+                "SELECT name FROM sqlite_master WHERE type = 'index'
+                 AND (name LIKE 'j\\_%' ESCAPE '\\' OR name LIKE 'v\\_%\\_\\_extreme' ESCAPE '\\'
+                      OR name LIKE 'v\\_%\\_\\_groups' ESCAPE '\\')",
+                (),
+            )
+            .await?;
+        let mut names = vec![];
+        while let Some(row) = rows.next().await? {
+            names.push(row.get::<String>(0)?);
+        }
+        drop(rows);
+        for name in names {
+            let quoted = quote_ident(&name);
+            if wanted.iter().any(|s| s.contains(&quoted)) {
+                continue;
             }
+            info!("dropping index {name}, which no view uses");
+            self.conn
+                .execute(&format!("DROP INDEX IF EXISTS {quoted}"), ())
+                .await?;
         }
         Ok(())
     }

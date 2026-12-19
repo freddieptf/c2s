@@ -3505,55 +3505,65 @@ views:
     assert!(engine.view_rows("two").await.unwrap().is_empty());
 }
 
-#[tokio::test]
-async fn the_group_index_of_an_earlier_version_is_dropped() {
-    let state = temp_state("old-group-index");
-    let yaml = r#"
-state: STATE
-feeds:
-  - id: main
-    selector: '{"selector": {}}'
-    sources:
-      - id: item
-        fields:
-          - {name: id, expr: "doc->>'_id'", type: text}
-          - {name: grp, expr: "doc->>'grp'", type: text}
-          - {name: n, expr: "doc->>'n'", type: integer}
-sinks:
-  - {id: a, type: sqlite, path: a.db}
-views:
-  - name: lowest
+const LOWEST: &str = r#"  - name: lowest
     from: item
     group_by: [{name: grp, expr: grp}]
     aggregates: [{name: low, min: n, type: integer}]
-    sinks: [a]
+    sinks: [a]"#;
+
+/// A config of one source and a copy view, and the given views after it.
+fn index_config(state: &str, views: &str) -> Config {
+    Config::parse(&format!(
+        r#"
+state: {state}
+feeds:
+  - id: main
+    selector: '{{"selector": {{}}}}'
+    sources:
+      - id: item
+        fields:
+          - {{name: id, expr: "doc->>'_id'", type: text}}
+          - {{name: grp, expr: "doc->>'grp'", type: text}}
+          - {{name: n, expr: "doc->>'n'", type: integer}}
+sinks:
+  - {{id: a, type: sqlite, path: a.db}}
+views:
+  - {{name: copy, from: item, key: [id], sinks: [a]}}
+{views}
 "#
-    .replace("STATE", &state);
-    drop(Engine::open(Config::parse(&yaml).unwrap()).await.unwrap());
-    // What an earlier version left behind.
-    let db = libsql::Builder::new_local(&state).build().await.unwrap();
+    ))
+    .unwrap()
+}
+
+/// The names of the indexes in a state file.
+async fn index_names(state: &str) -> Vec<String> {
+    let db = libsql::Builder::new_local(state).build().await.unwrap();
     let conn = db.connect().unwrap();
-    conn.execute("CREATE INDEX v_lowest__groups ON feed_item (grp)", ())
-        .await
-        .unwrap();
-    drop(conn);
-    drop(db);
-    let engine = Engine::open(Config::parse(&yaml).unwrap()).await.unwrap();
-    let conn = libsql::Builder::new_local(&state)
-        .build()
-        .await
-        .unwrap()
-        .connect()
-        .unwrap();
     let mut rows = conn
-        .query("SELECT name FROM sqlite_master WHERE type = 'index' AND name LIKE 'v\\_lowest\\_\\_%' ESCAPE '\\'", ())
+        .query("SELECT name FROM sqlite_master WHERE type = 'index'", ())
         .await
         .unwrap();
     let mut names = vec![];
     while let Some(row) = rows.next().await.unwrap() {
         names.push(row.get::<String>(0).unwrap());
     }
-    drop(engine);
+    names
+}
+
+#[tokio::test]
+async fn the_group_index_of_an_earlier_version_is_dropped() {
+    let state = temp_state("old-group-index");
+    drop(Engine::open(index_config(&state, LOWEST)).await.unwrap());
+    // What an earlier version left behind.
+    let db = libsql::Builder::new_local(&state).build().await.unwrap();
+    db.connect()
+        .unwrap()
+        .execute("CREATE INDEX v_lowest__groups ON feed_item (grp)", ())
+        .await
+        .unwrap();
+    drop(db);
+    drop(Engine::open(index_config(&state, LOWEST)).await.unwrap());
+    let names = index_names(&state).await;
     assert!(
         !names.contains(&"v_lowest__groups".to_string()),
         "{names:?}"
@@ -3562,5 +3572,18 @@ views:
         names.contains(&"v_lowest__low__extreme".to_string()),
         "{names:?}"
     );
+    clean(&state);
+}
+
+#[tokio::test]
+async fn the_indexes_of_a_view_taken_out_of_the_config_are_dropped() {
+    let state = temp_state("removed-view-index");
+    drop(Engine::open(index_config(&state, LOWEST)).await.unwrap());
+    assert!(index_names(&state)
+        .await
+        .contains(&"v_lowest__low__extreme".to_string()));
+    drop(Engine::open(index_config(&state, "")).await.unwrap());
+    let names = index_names(&state).await;
+    assert!(!names.iter().any(|n| n.ends_with("__extreme")), "{names:?}");
     clean(&state);
 }
