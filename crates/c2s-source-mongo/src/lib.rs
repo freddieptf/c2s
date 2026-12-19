@@ -279,7 +279,9 @@ impl MongoSource {
         let time = answer.get_timestamp("operationTime").map_err(|_| {
             Error::Data("the server gave no cluster time: change streams need a replica set".into())
         })?;
-        Ok(Position::At(stamp(time)).encode())
+        // The stream starts at a time itself, and the time answered is that of
+        // the last write, which came before now. One more leaves it out.
+        Ok(Position::At(stamp(time) + 1).encode())
     }
 
     /// Waits for changes after `since`. Returns an empty batch, with the

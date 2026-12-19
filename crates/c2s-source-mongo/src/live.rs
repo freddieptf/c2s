@@ -368,7 +368,7 @@ async fn the_deletion_of_a_document_that_was_never_wanted_is_left_out() {
     let start = source.first_position().await.unwrap();
     f.docs.delete_one(doc! { "_id": "other-1" }).await.unwrap();
     let batch = source.changes(&start).await.unwrap();
-    assert!(batch.changes.is_empty());
+    assert!(batch.changes.is_empty(), "{:?}", batch.changes);
     // And it carries on: a deletion of a wanted document arrives.
     f.docs.delete_one(doc! { "type": "order" }).await.unwrap();
     let batch = source.changes(&batch.seq).await.unwrap();
