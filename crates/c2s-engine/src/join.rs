@@ -63,14 +63,6 @@ fn missing_columns(right: &Source, join: &Join, fill: &[String]) -> String {
         .join(", ")
 }
 
-/// The columns that tell the rows of a source apart.
-fn identity(source: &Source) -> Vec<&'static str> {
-    match source.shared() {
-        true => vec!["_id", "feed"],
-        false => vec!["_id"],
-    }
-}
-
 /// Indexes that let one side be looked up by the other's changes. They are
 /// named by what they cover, so that views joining the same fields share them.
 pub fn indexes(left: &Source, right: &Source, join: &Join) -> Vec<String> {
@@ -130,31 +122,43 @@ pub fn from_right(left: &Source, right: &Source, join: &Join, fill: &[String]) -
     if join.kind == JoinKind::Left {
         // `_n` is how many right rows a left row has now, `_d` how many more
         // than before. It had none before when they are the same.
-        let (counted, inner) = (feed_table(&right.id), matches(join, "l", "r"));
-        let ids = identity(left);
-        let slots: Vec<String> = ids
+        //
+        // Both depend only on the values a left row is joined on, which every
+        // right row that changed shares with the left rows it touches. So
+        // they are worked out once for each such set of values, `_k`, and
+        // not once for each left row, of which one change can touch many.
+        let counted = feed_table(&right.id);
+        let keys: Vec<String> = join
+            .on
             .iter()
             .enumerate()
-            .map(|(i, c)| format!("l.{} AS _l{i}", q(c)))
+            .map(|(i, (_, r))| format!("s.{} AS _k{i}", q(r)))
             .collect();
-        let group: Vec<String> = ids.iter().map(|c| format!("l.{}", q(c))).collect();
-        let same_row: Vec<String> = ids
+        let groups: Vec<String> = join.on.iter().map(|(_, r)| format!("s.{}", q(r))).collect();
+        let inner: Vec<String> = join
+            .on
+            .iter()
+            .map(|(_, r)| format!("r.{0} = s.{0}", q(r)))
+            .collect();
+        let same: Vec<String> = join
+            .on
             .iter()
             .enumerate()
-            .map(|(i, c)| format!("l.{} = x._l{i}", q(c)))
+            .map(|(i, (l, _))| format!("l.{} = x._k{i}", q(l)))
             .collect();
         sql.push(format!(
             "INSERT INTO _changes
              SELECT (x._n = 0) - (x._n - x._d = 0), l._id, {columns}, {}
              FROM (SELECT {}, SUM(s._weight) AS _d,
-                          (SELECT COUNT(*) FROM {counted} r WHERE {inner}) AS _n
-                   FROM _side s JOIN {rows} l ON {found} GROUP BY {}) x
+                          (SELECT COUNT(*) FROM {counted} r WHERE {}) AS _n
+                   FROM _side s GROUP BY {}) x
              JOIN {rows} l ON {}
              WHERE (x._n = 0) <> (x._n - x._d = 0)",
             missing_columns(right, join, fill),
-            slots.join(", "),
-            group.join(", "),
-            same_row.join(" AND ")
+            keys.join(", "),
+            inner.join(" AND "),
+            groups.join(", "),
+            same.join(" AND ")
         ));
     }
     sql
