@@ -3106,3 +3106,286 @@ fn a_bad_http_setting_is_refused() {
     let error = Config::parse(&format!("http: localhost\n{text}")).unwrap_err();
     assert!(error.contains("127.0.0.1:9090"), "{error}");
 }
+
+const ITEMS_AB: &str = r#"
+  - {name: items, from: item, fields: [id, label, created], key: [id], sinks: [a, b]}"#;
+
+fn leak(s: String) -> &'static str {
+    Box::leak(s.into_boxed_str())
+}
+
+/// A harness whose first sink has `rows` items, and whose second sink is new,
+/// so that it gets a snapshot. The engine reads in chunks of `chunk` rows.
+async fn harness_with_new_sink(state: &str, rows: usize, chunk: usize) -> Harness {
+    let mut h = Harness::with(Engine::open(config(state, &[ITEMS])).await.unwrap()).await;
+    let ops: Vec<Op> = (0..rows)
+        .map(|i| Put(leak(format!("id-{i:03}")), ALPHA, JAN))
+        .collect();
+    h.run(&ops).await;
+    drop(h.engine);
+    let engine = Engine::open(config(state, &[ITEMS_AB]))
+        .await
+        .unwrap()
+        .with_max_rows(chunk);
+    Harness {
+        a: h.a,
+        ..Harness::with(engine).await
+    }
+}
+
+#[tokio::test]
+async fn a_snapshot_is_sent_in_chunks_that_hold_every_row_once() {
+    let state = temp_state("chunks");
+    let h = harness_with_new_sink(&state, 25, 4).await;
+    h.deliver().await;
+    // 25 rows in chunks of 4 is 7 parts, and no part is bigger than a chunk.
+    assert_eq!(h.b.parts("items"), (7, 4));
+    assert_eq!(h.b.rows("items").len(), 25);
+    assert_eq!(h.b.rows("items"), h.a.rows("items"));
+    assert_eq!(
+        h.b.position("items").await.unwrap(),
+        h.engine.batch().await.unwrap()
+    );
+    // Nothing more is sent on the next round.
+    h.deliver().await;
+    assert_eq!(h.b.parts("items"), (7, 4));
+    clean(&state);
+}
+
+#[tokio::test]
+async fn a_snapshot_that_failed_halfway_is_sent_again_from_the_start() {
+    let state = temp_state("halfway");
+    let h = harness_with_new_sink(&state, 10, 3).await;
+    // The sink goes down after the first part.
+    struct DownAfterOne {
+        inner: Arc<MemorySink>,
+        parts: std::sync::atomic::AtomicUsize,
+    }
+    #[async_trait]
+    impl Sink for DownAfterOne {
+        async fn prepare(&self, schema: &ViewSchema) -> Result<(), SinkError> {
+            self.inner.prepare(schema).await
+        }
+        async fn position(&self, view: &str) -> Result<u64, SinkError> {
+            self.inner.position(view).await
+        }
+        async fn apply(
+            &self,
+            schema: &ViewSchema,
+            batch: u64,
+            changes: &[Change],
+        ) -> Result<(), SinkError> {
+            self.inner.apply(schema, batch, changes).await
+        }
+        async fn apply_part(
+            &self,
+            schema: &ViewSchema,
+            changes: &[Change],
+        ) -> Result<(), SinkError> {
+            if self.parts.fetch_add(1, Ordering::SeqCst) >= 1 {
+                return Err(SinkError::Backend("down".into()));
+            }
+            self.inner.apply_part(schema, changes).await
+        }
+    }
+    let flaky = DownAfterOne {
+        inner: h.b.clone(),
+        parts: Default::default(),
+    };
+    assert!(h.engine.deliver("b", &flaky).await.is_err());
+    // Some rows are there, and the position was not recorded.
+    assert_eq!(h.b.rows("items").len(), 3);
+    assert_eq!(h.b.position("items").await.unwrap(), 0);
+    // The sink is back: everything is sent, from the start.
+    h.deliver().await;
+    assert_eq!(h.b.rows("items"), h.a.rows("items"));
+    assert!(h.b.position("items").await.unwrap() > 0);
+    clean(&state);
+}
+
+#[tokio::test]
+async fn changes_made_while_a_snapshot_is_read_end_up_in_the_sink() {
+    let state = temp_state("meanwhile");
+    let mut h = harness_with_new_sink(&state, 12, 3).await;
+    // While the second part is sent, documents change: one is edited, one
+    // deleted, one added, in the first rows, the last ones and a new one.
+    let edits = h.changes(&[
+        Put("id-000", BETA, FEB),
+        Delete("id-011"),
+        Put("id-005", BETA, FEB),
+        Put("zzz-new", ALPHA, JAN),
+    ]);
+    struct Interfering {
+        inner: Arc<MemorySink>,
+        engine: Arc<Engine>,
+        edits: StdMutex<Option<Vec<DocChange>>>,
+        parts: std::sync::atomic::AtomicUsize,
+    }
+    #[async_trait]
+    impl Sink for Interfering {
+        async fn prepare(&self, schema: &ViewSchema) -> Result<(), SinkError> {
+            self.inner.prepare(schema).await
+        }
+        async fn position(&self, view: &str) -> Result<u64, SinkError> {
+            self.inner.position(view).await
+        }
+        async fn apply(
+            &self,
+            schema: &ViewSchema,
+            batch: u64,
+            changes: &[Change],
+        ) -> Result<(), SinkError> {
+            self.inner.apply(schema, batch, changes).await
+        }
+        async fn apply_part(
+            &self,
+            schema: &ViewSchema,
+            changes: &[Change],
+        ) -> Result<(), SinkError> {
+            self.inner.apply_part(schema, changes).await?;
+            if self.parts.fetch_add(1, Ordering::SeqCst) == 1 {
+                let changes = self.edits.lock().unwrap().take().unwrap();
+                let batch = Batch {
+                    seq: "meanwhile".into(),
+                    changes,
+                };
+                self.engine.apply_batch("item", &batch).await.unwrap();
+            }
+            Ok(())
+        }
+    }
+    let sink = Interfering {
+        inner: h.b.clone(),
+        engine: h.engine.clone(),
+        edits: StdMutex::new(Some(edits)),
+        parts: Default::default(),
+    };
+    h.engine.deliver("b", &sink).await.unwrap();
+    h.deliver().await;
+    h.deliver().await;
+    // Sink a got the same changes the usual way, one batch at a time.
+    let truth = sorted(h.a.rows("items"));
+    assert_eq!(truth.len(), 12);
+    assert!(truth.iter().any(|r| r[0] == text(Some("zzz-new"))));
+    assert!(!truth.iter().any(|r| r[0] == text(Some("id-011"))));
+    assert_eq!(sorted(h.b.rows("items")), truth);
+    clean(&state);
+}
+
+#[tokio::test]
+async fn metrics_do_not_wait_for_the_engine_lock() {
+    let state = temp_state("metrics-lock");
+    let mut h = Harness::with(Engine::open(config(&state, &[ITEMS])).await.unwrap()).await;
+    h.run(&[Put("a", ALPHA, JAN), Put("b", BETA, FEB)]).await;
+    // Somebody holds the lock, as a long batch does. The scrape still answers.
+    let guard = h.engine.lock.lock().await;
+    let answer = tokio::time::timeout(Duration::from_secs(5), h.engine.metrics()).await;
+    drop(guard);
+    let metrics = answer.expect("metrics waited for the lock").unwrap();
+    assert_eq!(metrics.views, [("items".to_string(), 2)]);
+    assert_eq!(metrics.sources, [("item".to_string(), 2)]);
+    clean(&state);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn many_metrics_at_once_all_answer() {
+    let state = temp_state("metrics-many");
+    let mut h = Harness::with(Engine::open(config(&state, &[ITEMS])).await.unwrap()).await;
+    h.run(&[Put("a", ALPHA, JAN), Put("b", BETA, FEB)]).await;
+    // /metrics and /readyz can both ask at the same moment, more than once.
+    let tasks: Vec<_> = (0..16)
+        .map(|_| {
+            let engine = h.engine.clone();
+            tokio::spawn(async move {
+                let mut failed = vec![];
+                for _ in 0..50 {
+                    if let Err(e) = engine.metrics().await {
+                        failed.push(e.to_string());
+                    }
+                }
+                failed
+            })
+        })
+        .collect();
+    let mut failed = vec![];
+    for task in tasks {
+        failed.extend(task.await.unwrap());
+    }
+    assert!(
+        failed.is_empty(),
+        "{} failed: {:?}",
+        failed.len(),
+        failed.first()
+    );
+    clean(&state);
+}
+
+#[tokio::test]
+async fn a_row_added_and_removed_while_a_snapshot_is_read_does_not_stay() {
+    let state = temp_state("add-remove");
+    let mut h = harness_with_new_sink(&state, 12, 3).await;
+    // A row is added after the first part and removed after the second, so
+    // both changes wait together in the outbox, and are added up to nothing.
+    // The snapshot must not have the row, or the sink would keep it.
+    let added = h.changes(&[Put("zzz-brief", ALPHA, JAN)]);
+    let removed = h.changes(&[Delete("zzz-brief")]);
+    struct Interfering {
+        inner: Arc<MemorySink>,
+        engine: Arc<Engine>,
+        added: StdMutex<Option<Vec<DocChange>>>,
+        removed: StdMutex<Option<Vec<DocChange>>>,
+        parts: std::sync::atomic::AtomicUsize,
+    }
+    #[async_trait]
+    impl Sink for Interfering {
+        async fn prepare(&self, schema: &ViewSchema) -> Result<(), SinkError> {
+            self.inner.prepare(schema).await
+        }
+        async fn position(&self, view: &str) -> Result<u64, SinkError> {
+            self.inner.position(view).await
+        }
+        async fn apply(
+            &self,
+            schema: &ViewSchema,
+            batch: u64,
+            changes: &[Change],
+        ) -> Result<(), SinkError> {
+            self.inner.apply(schema, batch, changes).await
+        }
+        async fn apply_part(
+            &self,
+            schema: &ViewSchema,
+            changes: &[Change],
+        ) -> Result<(), SinkError> {
+            self.inner.apply_part(schema, changes).await?;
+            let seen = self.parts.fetch_add(1, Ordering::SeqCst);
+            let step = match seen {
+                0 => self.added.lock().unwrap().take().map(|c| ("added", c)),
+                1 => self.removed.lock().unwrap().take().map(|c| ("removed", c)),
+                _ => None,
+            };
+            if let Some((name, changes)) = step {
+                let batch = Batch {
+                    seq: name.into(),
+                    changes,
+                };
+                self.engine.apply_batch("item", &batch).await.unwrap();
+            }
+            Ok(())
+        }
+    }
+    let sink = Interfering {
+        inner: h.b.clone(),
+        engine: h.engine.clone(),
+        added: StdMutex::new(Some(added)),
+        removed: StdMutex::new(Some(removed)),
+        parts: Default::default(),
+    };
+    h.engine.deliver("b", &sink).await.unwrap();
+    h.deliver().await;
+    h.deliver().await;
+    let truth = sorted(h.a.rows("items"));
+    assert_eq!(truth.len(), 12, "the brief row is gone from the view");
+    assert_eq!(sorted(h.b.rows("items")), truth);
+    clean(&state);
+}

@@ -215,7 +215,7 @@ Give each aggregate exactly one of the six functions. Groups with no documents l
 
 ## A sink that lost its place
 
-Each sink keeps its own position in a table next to the view's tables. If a sink's position is gone or older than what the outbox still holds (a restore from a backup, a dropped position table), c2s sends it the whole view as inserts, and rows it holds that are no longer in the view are not removed. Empty the view's tables in that sink first, and the snapshot fills them.
+Each sink keeps its own position in a table next to the view's tables. If a sink's position is gone or older than what the outbox still holds (a restore from a backup, a dropped position table), c2s sends it the whole view as inserts, and rows it holds that are no longer in the view are not removed. Empty the view's tables in that sink first, and the snapshot fills them. The snapshot is sent in parts of about 10,000 rows, read a part at a time, so a big view is never held in memory and ingestion goes on between the parts. The sink's position is recorded after the last part, so a snapshot that was cut short is sent again from the start.
 
 ## Changing the config
 
