@@ -210,7 +210,7 @@ Give each aggregate exactly one of the six functions. Groups with no documents l
 
 - Sums and averages of `real` values are kept by adding and subtracting each change, so floating point rounding builds up over many changes: a group can show a sum that no set of rows would give exactly (0.1 + 0.2 - 0.2 is not 0.1). Integer sums are exact.
 - `avg` keeps a sum and a count next to the column. The sum is real even for integers, so it is exact only up to 2^53.
-- `min` and `max` keep only the extreme. A new value is merged into it. When a removed document held the stored extreme, that group is read again from the stored rows of the source, through an index on the group keys. The group expressions must give the same result every time they are evaluated.
+- `min` and `max` keep only the extreme. A new value is merged into it. When a removed document held the stored extreme, the group's new extreme is looked up in an index of the source's rows, made for it on the group keys and the value (one for a `min` and a `max` of the same value). That costs the same for a group of ten rows and a group of a million, and the index adds a little to each write of the source. The group expressions must give the same result every time they are evaluated.
 - `count_distinct` keeps a table of every distinct value in each group, with how many documents hold it, because a value can only be dropped once nobody holds it. On a column that differs in every document that is about one row per document.
 
 ## A sink that lost its place

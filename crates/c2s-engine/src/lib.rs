@@ -416,9 +416,17 @@ impl Engine {
                 aggregates,
             } = &view.kind
             {
+                // The index of earlier versions, which the per-extreme ones
+                // replace. Each write of the source would pay for both.
+                let old = quote_ident(&format!("v_{}__groups", view.name));
+                self.conn
+                    .execute(&format!("DROP INDEX IF EXISTS {old}"), ())
+                    .await?;
                 if aggregate::extremes(aggregates).next().is_some() {
                     let rows = feed_table(&view.input.id);
-                    statements.push(aggregate::group_index(&view.name, &rows, group_by));
+                    statements.extend(aggregate::group_indexes(
+                        &view.name, &rows, group_by, aggregates,
+                    ));
                 }
             }
             for statement in statements {
@@ -1396,10 +1404,11 @@ async fn create_view_table(
         columns.extend(aggregate::hidden_columns(aggregates));
         extra = aggregate::value_tables(&view.name, group_by, aggregates);
         if aggregate::extremes(aggregates).next().is_some() {
-            extra.push(aggregate::group_index(
+            extra.extend(aggregate::group_indexes(
                 &view.name,
                 &feed_table(&source.id),
                 group_by,
+                aggregates,
             ));
         }
     }
@@ -1725,14 +1734,17 @@ async fn apply_view(
             group_by,
             aggregates,
         } => {
-            for statement in aggregate::maintain(
+            for step in aggregate::maintain(
                 &view.name,
                 &feed_table(&source.id),
                 &columns,
                 group_by,
                 aggregates,
             ) {
-                run(conn, view, &statement).await?;
+                match step {
+                    aggregate::Step::Sql(statement) => run(conn, view, &statement).await?,
+                    aggregate::Step::Reread(reread) => read_again(conn, view, &reread).await?,
+                }
             }
             (
                 "(SELECT * FROM _vold EXCEPT SELECT * FROM _vnew)".to_string(),
@@ -1767,6 +1779,36 @@ async fn apply_view(
     }
     conn.execute("DROP TABLE _vold", ()).await?;
     conn.execute("DROP TABLE _vnew", ()).await?;
+    Ok(())
+}
+
+/// Reads an extreme again for each group that lost it, one group at a time.
+async fn read_again(
+    conn: &Connection,
+    view: &View,
+    reread: &aggregate::Reread,
+) -> Result<(), EngineError> {
+    let failed = |e: libsql::Error| EngineError::Data(format!("view {}: {e}", view.name));
+    let mut rows = conn.query(&reread.hits, ()).await.map_err(failed)?;
+    let mut groups: Vec<(i64, Vec<libsql::Value>)> = Vec::new();
+    while let Some(row) = rows.next().await.map_err(failed)? {
+        let rowid = row.get::<i64>(0).map_err(failed)?;
+        let values = (1..row.column_count())
+            .map(|i| row.get_value(i))
+            .collect::<Result<_, _>>()
+            .map_err(failed)?;
+        groups.push((rowid, values));
+    }
+    drop(rows);
+    let update = conn.prepare(&reread.update).await.map_err(failed)?;
+    for (rowid, mut values) in groups {
+        values.push(libsql::Value::Integer(rowid));
+        update
+            .execute(libsql::params_from_iter(values))
+            .await
+            .map_err(failed)?;
+        update.reset();
+    }
     Ok(())
 }
 

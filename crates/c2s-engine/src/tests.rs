@@ -3287,6 +3287,44 @@ async fn metrics_do_not_wait_for_the_engine_lock() {
     clean(&state);
 }
 
+#[tokio::test]
+async fn an_extreme_that_is_read_again_keeps_to_its_filter() {
+    const FILTERED: &str = r#"
+  - name: first_alpha
+    from: item
+    sinks: [a]
+    group_by:
+      - {name: owner, expr: owner_id}
+    aggregates:
+      - {name: first_jan, min: created, type: timestamp, where: "label = 'alpha'"}
+      - {name: last_any, max: created, type: timestamp}"#;
+    let mut h = Harness::new(&[FILTERED]).await;
+    let row = |h: &Harness| h.a.rows("first_alpha");
+    let ts = |s: &str| Text(format!("{s} 00:00:00"));
+    h.run(&[
+        PutOwner("a", ALPHA, JAN, "o1"),
+        // Earlier than both, but not alpha: it is left out of the first.
+        PutOwner("b", BETA, Some("2026-01-05"), "o1"),
+        PutOwner("c", ALPHA, FEB, "o1"),
+    ])
+    .await;
+    assert_eq!(
+        row(&h),
+        [[Text("o1".into()), ts("2026-01-10"), ts("2026-02-10")]]
+    );
+    // The first alpha goes: the next alpha is the answer, not the beta.
+    h.run(&[Delete("a")]).await;
+    assert_eq!(
+        row(&h),
+        [[Text("o1".into()), ts("2026-02-10"), ts("2026-02-10")]]
+    );
+    // The last goes too: the other extreme is read again, over every row.
+    h.run(&[Delete("c")]).await;
+    assert_eq!(row(&h), [[Text("o1".into()), Null, ts("2026-01-05")]]);
+    h.run(&[Delete("b")]).await;
+    assert!(row(&h).is_empty());
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn many_metrics_at_once_all_answer() {
     let state = temp_state("metrics-many");
@@ -3387,5 +3425,65 @@ async fn a_row_added_and_removed_while_a_snapshot_is_read_does_not_stay() {
     let truth = sorted(h.a.rows("items"));
     assert_eq!(truth.len(), 12, "the brief row is gone from the view");
     assert_eq!(sorted(h.b.rows("items")), truth);
+    clean(&state);
+}
+
+#[tokio::test]
+async fn the_group_index_of_an_earlier_version_is_dropped() {
+    let state = temp_state("old-group-index");
+    let yaml = r#"
+state: STATE
+feeds:
+  - id: main
+    selector: '{"selector": {}}'
+    sources:
+      - id: item
+        fields:
+          - {name: id, expr: "doc->>'_id'", type: text}
+          - {name: grp, expr: "doc->>'grp'", type: text}
+          - {name: n, expr: "doc->>'n'", type: integer}
+sinks:
+  - {id: a, type: sqlite, path: a.db}
+views:
+  - name: lowest
+    from: item
+    group_by: [{name: grp, expr: grp}]
+    aggregates: [{name: low, min: n, type: integer}]
+    sinks: [a]
+"#
+    .replace("STATE", &state);
+    drop(Engine::open(Config::parse(&yaml).unwrap()).await.unwrap());
+    // What an earlier version left behind.
+    let db = libsql::Builder::new_local(&state).build().await.unwrap();
+    let conn = db.connect().unwrap();
+    conn.execute("CREATE INDEX v_lowest__groups ON feed_item (grp)", ())
+        .await
+        .unwrap();
+    drop(conn);
+    drop(db);
+    let engine = Engine::open(Config::parse(&yaml).unwrap()).await.unwrap();
+    let conn = libsql::Builder::new_local(&state)
+        .build()
+        .await
+        .unwrap()
+        .connect()
+        .unwrap();
+    let mut rows = conn
+        .query("SELECT name FROM sqlite_master WHERE type = 'index' AND name LIKE 'v\\_lowest\\_\\_%' ESCAPE '\\'", ())
+        .await
+        .unwrap();
+    let mut names = vec![];
+    while let Some(row) = rows.next().await.unwrap() {
+        names.push(row.get::<String>(0).unwrap());
+    }
+    drop(engine);
+    assert!(
+        !names.contains(&"v_lowest__groups".to_string()),
+        "{names:?}"
+    );
+    assert!(
+        names.contains(&"v_lowest__low__extreme".to_string()),
+        "{names:?}"
+    );
     clean(&state);
 }

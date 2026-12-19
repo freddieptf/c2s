@@ -9,12 +9,11 @@
 //!   reaches 0 is dropped. The count changes by the number of values that
 //!   appeared minus the number that vanished.
 //! - `min` and `max` keep only the extreme itself. New values are merged into
-//!   it. When a removed value equals the stored extreme, the group is read
-//!   again from the rows of the source, through an index on its group keys.
-//!   Nothing else is kept, at the price of that occasional read.
+//!   it. When a removed value equals the stored extreme, the new one is
+//!   looked up in an index of the source's rows on the group keys and the
+//!   value. Nothing else is kept, at the price of that index.
 //!
-//! A batch costs work in proportion to its changes, except for a group whose
-//! extreme was removed.
+//! A batch costs work in proportion to its changes.
 
 use super::{names, view_table};
 use crate::config::{Aggregate, Function, GroupKey};
@@ -282,14 +281,38 @@ fn average_column(aggregate: &Aggregate) -> Option<String> {
     ))
 }
 
-/// The index that lets a group be read again by its keys.
-pub fn group_index(view: &str, rows: &str, group_by: &[GroupKey]) -> String {
+/// The indexes that let an extreme be read again from its group: for each
+/// value that an extreme is taken of, one on the group keys and that value,
+/// so that finding it is a look-up and not a read of the whole group. A `min`
+/// and a `max` of one value share it, since an index runs both ways. It
+/// holds only the rows the aggregate counts, so the query's own `WHERE` is
+/// what lets SQLite use it.
+pub fn group_indexes(
+    view: &str,
+    rows: &str,
+    group_by: &[GroupKey],
+    aggregates: &[Aggregate],
+) -> Vec<String> {
     let exprs: Vec<String> = group_by.iter().map(|g| format!("({})", g.expr)).collect();
-    format!(
-        "CREATE INDEX IF NOT EXISTS {} ON {rows} ({})",
-        q(&format!("v_{view}__groups")),
-        exprs.join(", ")
-    )
+    let mut made: Vec<(String, Option<&str>)> = Vec::new();
+    let mut sql = Vec::new();
+    for aggregate in extremes(aggregates) {
+        let expr = format!("({})", aggregate.function.expr());
+        let filter = aggregate.filter.as_deref();
+        if made.iter().any(|(e, f)| *e == expr && *f == filter) {
+            continue;
+        }
+        made.push((expr.clone(), filter));
+        let mut columns = exprs.clone();
+        columns.push(expr);
+        let filter = filter.map_or(String::new(), |f| format!(" WHERE ({f})"));
+        sql.push(format!(
+            "CREATE INDEX IF NOT EXISTS {} ON {rows} ({}){filter}",
+            q(&format!("v_{view}__{}__extreme", aggregate.name)),
+            columns.join(", ")
+        ));
+    }
+    sql
 }
 
 /// The groups in which a removed row held the stored extreme, which a new
@@ -331,24 +354,58 @@ fn merge_extreme(table: &str, aggregate: &Aggregate) -> String {
     )
 }
 
+/// One step of keeping an aggregate view up to date: a statement, or an
+/// extreme that is read again for the groups that lost it.
+pub enum Step {
+    Sql(String),
+    Reread(Reread),
+}
+
 /// An extreme found again from the rows of the source, for the groups it
 /// was removed from.
-fn read_extreme(table: &str, rows: &str, group_by: &[GroupKey], aggregate: &Aggregate) -> String {
+///
+/// It is done a group at a time, with the group's values passed in, because
+/// only then does SQLite look the extreme up in the index made for it. Left
+/// in one statement, with the group taken from the view row, it reads the
+/// whole group, which for a big one is most of the table.
+pub struct Reread {
+    /// Gives the rowid of each view row to read again, then its group values.
+    pub hits: String,
+    /// Sets the extreme of one row. The parameters are the group values, in
+    /// order, and then the rowid.
+    pub update: String,
+}
+
+fn read_extreme(table: &str, rows: &str, group_by: &[GroupKey], aggregate: &Aggregate) -> Reread {
     let filter = aggregate.filter.as_deref().unwrap_or("TRUE");
     let same: Vec<String> = group_by
         .iter()
-        .map(|g| format!("({}) IS {table}.{}", g.expr, q(&g.name)))
+        .enumerate()
+        .map(|(i, g)| format!("({}) IS ?{}", g.expr, i + 1))
         .collect();
-    format!(
-        "UPDATE {table} SET {name} = (SELECT {function}({expr}) FROM {rows}
-                                      WHERE ({filter}) AND {})
-         WHERE rowid IN (SELECT r FROM {hits})",
-        same.join(" AND "),
-        name = q(&aggregate.name),
-        function = extreme_function(aggregate),
-        expr = aggregate.function.expr(),
-        hits = hits_table(aggregate)
-    )
+    let groups: Vec<String> = group_by.iter().map(|g| q(&g.name)).collect();
+    // MIN and MAX skip NULL, so the rows with one are left out.
+    let expr = format!("({})", aggregate.function.expr());
+    let order = match aggregate.function {
+        Function::Max(_) => " DESC",
+        _ => "",
+    };
+    Reread {
+        hits: format!(
+            "SELECT rowid, {} FROM {table} WHERE rowid IN (SELECT r FROM {})",
+            groups.join(", "),
+            hits_table(aggregate)
+        ),
+        update: format!(
+            "UPDATE {table} SET {name} = (SELECT {expr} FROM {rows}
+                                           WHERE ({filter}) AND {} AND {expr} IS NOT NULL
+                                           ORDER BY {expr}{order} LIMIT 1)
+             WHERE rowid = ?{}",
+            same.join(" AND "),
+            group_by.len() + 1,
+            name = q(&aggregate.name)
+        ),
+    }
 }
 
 /// Every statement that folds `_changes` into an aggregate view, in order.
@@ -360,7 +417,7 @@ pub fn maintain(
     columns: &[&str],
     group_by: &[GroupKey],
     aggregates: &[Aggregate],
-) -> Vec<String> {
+) -> Vec<Step> {
     let table = view_table(view);
     let visible = names(columns);
     let qualified = columns
@@ -430,7 +487,11 @@ pub fn maintain(
             same_names(&table, "d", group_by)
         ));
     }
-    sql.extend(extremes(aggregates).map(|a| read_extreme(&table, rows, group_by, a)));
+    // The extremes are read again here, between the statements before and after.
+    let before = std::mem::take(&mut sql);
+    let rereads: Vec<Step> = extremes(aggregates)
+        .map(|a| Step::Reread(read_extreme(&table, rows, group_by, a)))
+        .collect();
     if !averages.is_empty() {
         sql.push(format!(
             "UPDATE {table} SET {} WHERE rowid IN ({touched})",
@@ -446,5 +507,10 @@ pub fn maintain(
     sql.push("DROP TABLE _delta".to_string());
     sql.extend(tracked(aggregates).map(|a| format!("DROP TABLE {}", changes_table(a))));
     sql.extend(extremes(aggregates).map(|a| format!("DROP TABLE {}", hits_table(a))));
-    sql
+    before
+        .into_iter()
+        .map(Step::Sql)
+        .chain(rereads)
+        .chain(sql.into_iter().map(Step::Sql))
+        .collect()
 }
