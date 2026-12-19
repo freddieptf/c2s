@@ -164,25 +164,44 @@ impl Sink for SqliteSink {
         batch: u64,
         changes: &[Change],
     ) -> Result<(), SinkError> {
+        self.write(schema, Some(batch), changes).await
+    }
+
+    async fn apply_part(&self, schema: &ViewSchema, changes: &[Change]) -> Result<(), SinkError> {
+        self.write(schema, None, changes).await
+    }
+}
+
+impl SqliteSink {
+    /// Applies changes in one transaction. With a batch number, it is checked
+    /// against the position first and recorded after. Without one, the rows
+    /// are written and the position is left where it is.
+    async fn write(
+        &self,
+        schema: &ViewSchema,
+        batch: Option<u64>,
+        changes: &[Change],
+    ) -> Result<(), SinkError> {
         schema.validate()?;
         let plan = plan(schema, changes)?;
         let _one_at_a_time = self.applying.lock().await;
 
         // Dropping the transaction on any error below rolls everything back.
         let tx = self.conn.transaction().await.map_err(backend)?;
-        let mut rows = tx
-            .query(
-                &format!("SELECT batch FROM {POSITIONS} WHERE view = ?1"),
-                params![schema.name.clone()],
-            )
-            .await
-            .map_err(backend)?;
-        if let Some(row) = rows.next().await.map_err(backend)? {
-            if batch <= row.get::<i64>(0).map_err(backend)? as u64 {
-                return Ok(());
+        if let Some(batch) = batch {
+            let mut rows = tx
+                .query(
+                    &format!("SELECT batch FROM {POSITIONS} WHERE view = ?1"),
+                    params![schema.name.clone()],
+                )
+                .await
+                .map_err(backend)?;
+            if let Some(row) = rows.next().await.map_err(backend)? {
+                if batch <= row.get::<i64>(0).map_err(backend)? as u64 {
+                    return Ok(());
+                }
             }
         }
-        drop(rows);
 
         let table = quote_ident(&schema.name);
         let key_columns: Vec<&str> = schema.key.iter().map(String::as_str).collect();
@@ -229,15 +248,17 @@ impl Sink for SqliteSink {
             insert.reset();
         }
 
-        tx.execute(
-            &format!(
-                "INSERT INTO {POSITIONS} (view, batch) VALUES (?1, ?2) \
-                 ON CONFLICT (view) DO UPDATE SET batch = EXCLUDED.batch"
-            ),
-            params![schema.name.clone(), batch as i64],
-        )
-        .await
-        .map_err(backend)?;
+        if let Some(batch) = batch {
+            tx.execute(
+                &format!(
+                    "INSERT INTO {POSITIONS} (view, batch) VALUES (?1, ?2) \
+                     ON CONFLICT (view) DO UPDATE SET batch = EXCLUDED.batch"
+                ),
+                params![schema.name.clone(), batch as i64],
+            )
+            .await
+            .map_err(backend)?;
+        }
         tx.commit().await.map_err(backend)
     }
 }

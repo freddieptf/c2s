@@ -315,10 +315,13 @@ impl MySqlSink {
         Ok(())
     }
 
+    /// One try at applying changes in a transaction. With a batch number, it
+    /// is checked against the position first and recorded after. Without
+    /// one, the rows are written and the position is left where it is.
     async fn apply_once(
         &self,
         schema: &ViewSchema,
-        batch: u64,
+        batch: Option<u64>,
         changes: &[Change],
     ) -> Result<(), Failure> {
         let plan = plan(schema, changes)?;
@@ -328,17 +331,19 @@ impl MySqlSink {
         let mut tx = conn.start_transaction(TxOpts::default()).await?;
 
         // Locking the row also stops a second writer applying the same batch.
-        let applied: Option<i64> = tx
-            .exec_first(
-                format!(
-                    "SELECT batch FROM {} WHERE view = ? FOR UPDATE",
-                    quote(POSITIONS)
-                ),
-                (&schema.name,),
-            )
-            .await?;
-        if batch <= applied.unwrap_or(0) as u64 {
-            return Ok(());
+        if let Some(batch) = batch {
+            let applied: Option<i64> = tx
+                .exec_first(
+                    format!(
+                        "SELECT batch FROM {} WHERE view = ? FOR UPDATE",
+                        quote(POSITIONS)
+                    ),
+                    (&schema.name,),
+                )
+                .await?;
+            if batch <= applied.unwrap_or(0) as u64 {
+                return Ok(());
+            }
         }
 
         let table = quote(&schema.name);
@@ -401,11 +406,13 @@ impl MySqlSink {
             tx.exec_drop(sql, params).await?;
         }
 
-        tx.exec_drop(
-            format!("UPDATE {} SET batch = ? WHERE view = ?", quote(POSITIONS)),
-            (batch as i64, &schema.name),
-        )
-        .await?;
+        if let Some(batch) = batch {
+            tx.exec_drop(
+                format!("UPDATE {} SET batch = ? WHERE view = ?", quote(POSITIONS)),
+                (batch as i64, &schema.name),
+            )
+            .await?;
+        }
         tx.commit().await?;
         Ok(())
     }
@@ -450,6 +457,23 @@ impl Sink for MySqlSink {
         batch: u64,
         changes: &[Change],
     ) -> Result<(), SinkError> {
+        self.retrying(schema, Some(batch), changes).await
+    }
+
+    async fn apply_part(&self, schema: &ViewSchema, changes: &[Change]) -> Result<(), SinkError> {
+        self.retrying(schema, None, changes).await
+    }
+}
+
+impl MySqlSink {
+    /// `apply_once`, again if the server undid the transaction to break a
+    /// deadlock.
+    async fn retrying(
+        &self,
+        schema: &ViewSchema,
+        batch: Option<u64>,
+        changes: &[Change],
+    ) -> Result<(), SinkError> {
         schema.validate()?;
         let mut attempt = 1;
         loop {
@@ -457,7 +481,7 @@ impl Sink for MySqlSink {
                 Ok(()) => return Ok(()),
                 Err(failure) if failure.is_retryable() && attempt < ATTEMPTS => {
                     log::warn!(
-                        "mysql batch {batch} of {} was undone by the server, trying again",
+                        "mysql write to {} was undone by the server, trying again",
                         schema.name
                     );
                     attempt += 1;

@@ -137,6 +137,13 @@ pub trait Sink: Send + Sync {
         batch: u64,
         changes: &[Change],
     ) -> Result<(), SinkError>;
+
+    /// Applies changes without a batch number, all or nothing, and leaves the
+    /// view's position where it is. A snapshot of a big view is sent as many
+    /// of these, followed by an [`apply`](Sink::apply) with no changes, which
+    /// records where the snapshot was taken. The changes are written the same
+    /// way, so one that was applied before and is sent again does no harm.
+    async fn apply_part(&self, schema: &ViewSchema, changes: &[Change]) -> Result<(), SinkError>;
 }
 
 /// What a sink has to do for one batch, once rows are checked and converted.

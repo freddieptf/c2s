@@ -313,6 +313,24 @@ impl Sink for PostgresSink {
         batch: u64,
         changes: &[Change],
     ) -> Result<(), SinkError> {
+        self.write(schema, Some(batch), changes).await
+    }
+
+    async fn apply_part(&self, schema: &ViewSchema, changes: &[Change]) -> Result<(), SinkError> {
+        self.write(schema, None, changes).await
+    }
+}
+
+impl PostgresSink {
+    /// Applies changes in one transaction. With a batch number, it is checked
+    /// against the position first and recorded after. Without one, the rows
+    /// are written and the position is left where it is.
+    async fn write(
+        &self,
+        schema: &ViewSchema,
+        batch: Option<u64>,
+        changes: &[Change],
+    ) -> Result<(), SinkError> {
         schema.validate()?;
         let plan = plan(schema, changes)?;
         let mut client = self.client().await?;
@@ -320,19 +338,21 @@ impl Sink for PostgresSink {
         let tx = client.transaction().await.map_err(backend)?;
 
         // Locking the row also stops a second writer applying the same batch.
-        let applied = tx
-            .query_opt(
-                &format!(
-                    "SELECT batch FROM {} WHERE view = $1 FOR UPDATE",
-                    self.positions()
-                ),
-                &[&schema.name],
-            )
-            .await
-            .map_err(backend)?
-            .map_or(0, |r| r.get::<_, i64>(0) as u64);
-        if batch <= applied {
-            return Ok(());
+        if let Some(batch) = batch {
+            let applied = tx
+                .query_opt(
+                    &format!(
+                        "SELECT batch FROM {} WHERE view = $1 FOR UPDATE",
+                        self.positions()
+                    ),
+                    &[&schema.name],
+                )
+                .await
+                .map_err(backend)?
+                .map_or(0, |r| r.get::<_, i64>(0) as u64);
+            if batch <= applied {
+                return Ok(());
+            }
         }
 
         let table = self.table(&schema.name);
@@ -422,16 +442,18 @@ impl Sink for PostgresSink {
             .collect();
         run_all(&tx, &insert, inserts).await.map_err(backend)?;
 
-        tx.execute(
-            &format!(
-                "INSERT INTO {} (view, batch) VALUES ($1, $2)
-                 ON CONFLICT (view) DO UPDATE SET batch = EXCLUDED.batch",
-                self.positions()
-            ),
-            &[&schema.name, &(batch as i64)],
-        )
-        .await
-        .map_err(backend)?;
+        if let Some(batch) = batch {
+            tx.execute(
+                &format!(
+                    "INSERT INTO {} (view, batch) VALUES ($1, $2)
+                     ON CONFLICT (view) DO UPDATE SET batch = EXCLUDED.batch",
+                    self.positions()
+                ),
+                &[&schema.name, &(batch as i64)],
+            )
+            .await
+            .map_err(backend)?;
+        }
         tx.commit().await.map_err(backend)
     }
 }

@@ -20,6 +20,8 @@ pub(crate) struct MemorySink {
     down: AtomicBool,
     /// Calls that reached a view, and the changes they carried.
     calls: StdMutex<HashMap<String, (usize, usize)>>,
+    /// The parts of snapshots that reached a view, and the most rows in one.
+    parts: StdMutex<HashMap<String, (usize, usize)>>,
 }
 
 struct MemView {
@@ -93,10 +95,31 @@ impl Sink for MemorySink {
         batch: u64,
         changes: &[Change],
     ) -> Result<(), SinkError> {
+        self.write(schema, Some(batch), changes)
+    }
+
+    async fn apply_part(&self, schema: &ViewSchema, changes: &[Change]) -> Result<(), SinkError> {
+        {
+            let mut parts = self.parts.lock().unwrap();
+            let entry = parts.entry(schema.name.clone()).or_default();
+            entry.0 += 1;
+            entry.1 = entry.1.max(changes.len());
+        }
+        self.write(schema, None, changes)
+    }
+}
+
+impl MemorySink {
+    fn write(
+        &self,
+        schema: &ViewSchema,
+        batch: Option<u64>,
+        changes: &[Change],
+    ) -> Result<(), SinkError> {
         if self.down.load(Ordering::SeqCst) {
             return Err(SinkError::Backend("down".into()));
         }
-        {
+        if batch.is_some() {
             let mut calls = self.calls.lock().unwrap();
             let entry = calls.entry(schema.name.clone()).or_default();
             entry.0 += 1;
@@ -105,7 +128,7 @@ impl Sink for MemorySink {
         let plan = plan(schema, changes)?;
         let mut views = self.views.lock().unwrap();
         let view = views.get_mut(&schema.name).expect("prepared");
-        if batch <= view.position {
+        if batch.is_some_and(|b| b <= view.position) {
             return Ok(());
         }
         let key: Vec<usize> = schema
@@ -118,8 +141,20 @@ impl Sink for MemorySink {
         view.rows
             .retain(|row| !plan.deletes.iter().any(|k| same(row, k)));
         view.rows.extend(plan.inserts);
-        view.position = batch;
+        if let Some(batch) = batch {
+            view.position = batch;
+        }
         Ok(())
+    }
+
+    /// How many parts of snapshots a view got, and the most rows in one.
+    fn parts(&self, view: &str) -> (usize, usize) {
+        self.parts
+            .lock()
+            .unwrap()
+            .get(view)
+            .copied()
+            .unwrap_or_default()
     }
 }
 

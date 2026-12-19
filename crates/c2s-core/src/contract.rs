@@ -44,6 +44,8 @@ macro_rules! sink_contract_tests {
             views_have_separate_positions,
             duplicate_inserts_keep_the_last,
             large_batch,
+            parts_leave_the_position_alone,
+            failed_part_applies_nothing,
         );
     };
     (@each $make:expr; $($name:ident,)*) => {
@@ -410,4 +412,51 @@ pub async fn large_batch<S: Inspect>(sink: &S) {
     let rows = sink.rows(&schema).await;
     assert_eq!(rows.len(), 3000);
     assert!(rows.contains(&item("id0", 1)));
+}
+
+/// A snapshot is sent in parts, and the position is recorded after them. A
+/// part writes its rows without touching the position, and one that is sent
+/// again, as after a snapshot that was cut short, does no harm.
+pub async fn parts_leave_the_position_alone<S: Inspect>(sink: &S) {
+    let schema = items(&unique("parts"), &["id"]);
+    sink.prepare(&schema).await.unwrap();
+    sink.apply(&schema, 2, &[insert("a", 1)]).await.unwrap();
+    sink.apply_part(&schema, &[insert("b", 1), insert("a", 5)])
+        .await
+        .unwrap();
+    assert_eq!(sink.position(&schema.name).await.unwrap(), 2);
+    expect(sink, &schema, vec![item("a", 5), item("b", 1)]).await;
+    // The same part again, then another, then the position.
+    sink.apply_part(&schema, &[insert("b", 1), insert("a", 5)])
+        .await
+        .unwrap();
+    sink.apply_part(&schema, &[insert("c", 1)]).await.unwrap();
+    assert_eq!(sink.position(&schema.name).await.unwrap(), 2);
+    sink.apply(&schema, 9, &[]).await.unwrap();
+    assert_eq!(sink.position(&schema.name).await.unwrap(), 9);
+    expect(
+        sink,
+        &schema,
+        vec![item("a", 5), item("b", 1), item("c", 1)],
+    )
+    .await;
+    // A part at a position the sink is already past is still written: it
+    // has no number to compare.
+    sink.apply_part(&schema, &[insert("d", 1)]).await.unwrap();
+    assert_eq!(sink.position(&schema.name).await.unwrap(), 9);
+}
+
+pub async fn failed_part_applies_nothing<S: Inspect>(sink: &S) {
+    let schema = items(&unique("badpart"), &["id"]);
+    sink.prepare(&schema).await.unwrap();
+    sink.apply(&schema, 1, &[insert("a", 1)]).await.unwrap();
+    let mut bad = item("c", 1);
+    bad[1] = Text("many".into());
+    let part = [insert("b", 1), Change::Insert(bad)];
+    assert!(matches!(
+        sink.apply_part(&schema, &part).await,
+        Err(SinkError::Data(_))
+    ));
+    expect(sink, &schema, vec![item("a", 1)]).await;
+    assert_eq!(sink.position(&schema.name).await.unwrap(), 1);
 }

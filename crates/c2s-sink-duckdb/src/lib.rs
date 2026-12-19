@@ -184,7 +184,12 @@ fn typed(columns: &[(&str, ColumnType)]) -> Vec<String> {
         .collect()
 }
 
-fn write(conn: &Connection, schema: &ViewSchema, batch: u64, plan: &Plan) -> duckdb::Result<()> {
+fn write(
+    conn: &Connection,
+    schema: &ViewSchema,
+    batch: Option<u64>,
+    plan: &Plan,
+) -> duckdb::Result<()> {
     let table = quote_ident(&schema.name);
     let columns: Vec<(&str, ColumnType)> = schema
         .columns
@@ -222,13 +227,15 @@ fn write(conn: &Connection, schema: &ViewSchema, batch: u64, plan: &Plan) -> duc
             typed(&columns).join(", ")
         ))?;
     }
-    conn.execute(
-        &format!(
-            "INSERT INTO {POSITIONS} (view, batch) VALUES (?, ?) \
-             ON CONFLICT (view) DO UPDATE SET batch = excluded.batch"
-        ),
-        params![schema.name, batch as i64],
-    )?;
+    if let Some(batch) = batch {
+        conn.execute(
+            &format!(
+                "INSERT INTO {POSITIONS} (view, batch) VALUES (?, ?) \
+                 ON CONFLICT (view) DO UPDATE SET batch = excluded.batch"
+            ),
+            params![schema.name, batch as i64],
+        )?;
+    }
     conn.execute_batch("COMMIT")
 }
 
@@ -259,9 +266,17 @@ impl Sink for DuckDbSink {
             if batch <= position_of(conn, &schema.name)? {
                 return Ok(());
             }
-            write(conn, &schema, batch, &plan).map_err(backend)
+            write(conn, &schema, Some(batch), &plan).map_err(backend)
         })
         .await
+    }
+
+    async fn apply_part(&self, schema: &ViewSchema, changes: &[Change]) -> Result<(), SinkError> {
+        schema.validate()?;
+        let plan = plan(schema, changes)?;
+        let schema = schema.clone();
+        self.with_file(move |conn| write(conn, &schema, None, &plan).map_err(backend))
+            .await
     }
 }
 
@@ -310,6 +325,13 @@ mod tests {
             changes: &[Change],
         ) -> Result<(), SinkError> {
             self.sink.apply(schema, batch, changes).await
+        }
+        async fn apply_part(
+            &self,
+            schema: &ViewSchema,
+            changes: &[Change],
+        ) -> Result<(), SinkError> {
+            self.sink.apply_part(schema, changes).await
         }
     }
 
