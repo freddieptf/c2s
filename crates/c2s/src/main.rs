@@ -1,6 +1,6 @@
 use std::{env, fs, process::ExitCode, sync::Arc};
 
-use c2s_core::{Sink, Status};
+use c2s_core::{Batch, Sink, Status};
 use c2s_engine::config::{Config, Feed, SinkKind};
 use c2s_engine::Engine;
 #[cfg(feature = "duckdb")]
@@ -12,6 +12,7 @@ use cli::Command;
 use env_logger::Env;
 use log::{error, info};
 use reader::Reader;
+use tokio::sync::mpsc::Receiver;
 use tokio::task::JoinSet;
 
 mod cli;
@@ -133,9 +134,10 @@ async fn follow(engine: Arc<Engine>, feed: Feed) -> Result<(), String> {
     let status: Arc<Status> = engine.status();
     let source = Reader::open(&feed).await?.report(status.clone(), &id);
     let confirmer = source.confirmer();
-    let (mut batches, _task) = source.spawn(since.clone(), 2);
+    let (mut batches, _task) = source.spawn(since.clone(), ahead(feed.batch_size));
     info!("feed {id} starts at {since}");
     while let Some(batch) = batches.recv().await {
+        let batch = coalesce(batch, &mut batches);
         let count = batch.changes.len();
         // A batch that cannot be applied is not skipped: stopping is
         // safer than losing changes.
@@ -150,6 +152,31 @@ async fn follow(engine: Arc<Engine>, feed: Feed) -> Result<(), String> {
         info!("feed {id}: applied {count} changes as batch {number}");
     }
     Err(format!("feed {id}: the source stopped"))
+}
+
+/// The most changes that waiting batches are put together up to.
+const COALESCE_UP_TO: usize = 5_000;
+
+/// How many batches a reader may be ahead of the engine. Several waiting
+/// batches are put together, so a queue too short gives little to put
+/// together. It holds about [`COALESCE_UP_TO`] changes at most, which is what
+/// bounds the memory, and 2 to 16 batches.
+fn ahead(batch_size: u32) -> usize {
+    (COALESCE_UP_TO / batch_size.max(1) as usize).clamp(2, 16)
+}
+
+/// Puts batches that are already waiting together with this one, up to
+/// [`COALESCE_UP_TO`] changes, so that many small ones, as when catching up,
+/// are applied as one. Each batch costs a fixed amount besides its changes.
+/// The changes stay in order, a later change to a document replaces an
+/// earlier one as it would have, and the position is the last one's.
+fn coalesce(mut batch: Batch, waiting: &mut Receiver<Batch>) -> Batch {
+    while batch.changes.len() < COALESCE_UP_TO {
+        let Ok(next) = waiting.try_recv() else { break };
+        batch.changes.extend(next.changes);
+        batch.seq = next.seq;
+    }
+    batch
 }
 
 /// Reads a feed again from where the job left off to where the feed ends,
@@ -190,5 +217,66 @@ async fn main() -> ExitCode {
             error!("{e}");
             ExitCode::FAILURE
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use c2s_core::DocChange;
+
+    fn batch(seq: &str, ids: &[&str]) -> Batch {
+        Batch {
+            seq: seq.into(),
+            changes: ids
+                .iter()
+                .map(|id| DocChange {
+                    id: id.to_string(),
+                    rev: "1-x".into(),
+                    deleted: false,
+                    doc: Default::default(),
+                })
+                .collect(),
+        }
+    }
+
+    fn ids(batch: &Batch) -> Vec<&str> {
+        batch.changes.iter().map(|c| c.id.as_str()).collect()
+    }
+
+    #[test]
+    fn the_queue_is_as_deep_as_the_batch_size_allows() {
+        assert_eq!(ahead(100), 16);
+        assert_eq!(ahead(1000), 5);
+        assert_eq!(ahead(5000), 2);
+        assert_eq!(ahead(50_000), 2);
+    }
+
+    #[tokio::test]
+    async fn waiting_batches_are_put_together_in_order() {
+        let (send, mut receive) = tokio::sync::mpsc::channel(8);
+        for b in [batch("2", &["b", "c"]), batch("3", &["a"]), batch("4", &[])] {
+            send.send(b).await.unwrap();
+        }
+        let first = coalesce(batch("1", &["a"]), &mut receive);
+        assert_eq!(ids(&first), ["a", "b", "c", "a"]);
+        assert_eq!(first.seq, "4");
+        // Nothing waits any more, so nothing is held back for more.
+        assert!(receive.try_recv().is_err());
+        let alone = coalesce(batch("5", &["x"]), &mut receive);
+        assert_eq!((ids(&alone), alone.seq.as_str()), (vec!["x"], "5"));
+    }
+
+    #[tokio::test]
+    async fn batches_are_put_together_only_up_to_a_limit() {
+        let (send, mut receive) = tokio::sync::mpsc::channel(8);
+        let many: Vec<String> = (0..COALESCE_UP_TO).map(|i| format!("d{i}")).collect();
+        let many: Vec<&str> = many.iter().map(String::as_str).collect();
+        send.send(batch("2", &["late"])).await.unwrap();
+        // Already at the limit: the waiting batch is left for the next round.
+        let got = coalesce(batch("1", &many), &mut receive);
+        assert_eq!(got.changes.len(), COALESCE_UP_TO);
+        assert_eq!(got.seq, "1");
+        assert_eq!(receive.try_recv().unwrap().seq, "2");
     }
 }
